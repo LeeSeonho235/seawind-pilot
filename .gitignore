@@ -1,0 +1,13 @@
+.venv/
+__pycache__/
+해양 데이터/
+*.hwp
+*.pdf
+*.docx
+스크린샷*.png
+decisions.csv
+.DS_Store
+out10_prev/
+out12_prev/
+out10_noseason/
+out10_noseason_log.txt
