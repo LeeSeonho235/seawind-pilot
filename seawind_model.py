@@ -299,6 +299,101 @@ S_ = pd.DataFrame(sens).round(3)
 print("\n[민감도: 늦은 전환 비용 x 지연비용]"); print(S_.to_string(index=False))
 S_.to_csv(f"{a.out}/sensitivity.csv", index=False, encoding="utf-8-sig")
 
+
+def policy_table(te_, yte_, decisions, wait_cost_, bo, boot_against, B=2000, seed=0):
+    """정책별 비용표 + 일단위 블록부트스트랩 CI. 메인 정책표(Pol) 만들 때 쓰던 로직을
+    표본 의존성 점검(상위 10일 제외/롤링 검증)에도 그대로 재사용하기 위해 함수로 분리."""
+    days_ = te_.t.dt.date.to_numpy()
+    ud_ = np.unique(days_)
+    pol_ = {k: np.where(w, wait_cost_, bo) for k, w in decisions.items()}
+    late_flag_ = {k: w & (yte_ == 0) for k, w in decisions.items()}
+    boat_flag_ = {k: (~w) | (w & (yte_ == 0)) for k, w in decisions.items()}
+    rows_ = [dict(policy=k, cost_per_order=pol_[k].mean(), late_rate=late_flag_[k].mean(),
+                  boat_rate=boat_flag_[k].mean()) for k in decisions]
+    Pol_ = pd.DataFrame(rows_)
+    if len(ud_) >= 2 and boot_against in pol_:
+        rng_ = np.random.default_rng(seed)
+        dayidx_ = {d: np.where(days_ == d)[0] for d in ud_}
+
+        def boot_(x_, y_):
+            diffs = []
+            for _ in range(B):
+                s = rng_.choice(len(ud_), len(ud_))
+                ii = np.concatenate([dayidx_[ud_[j]] for j in s])
+                diffs.append(x_[ii].mean() - y_[ii].mean())
+            return np.percentile(diffs, [2.5, 97.5])
+
+        for k in decisions:
+            if k == boot_against:
+                continue
+            lo_, hi_ = boot_(pol_[boot_against], pol_[k])
+            Pol_.loc[Pol_.policy == k, "prob_minus_this_CI95"] = f"[{lo_:.2f}, {hi_:.2f}]"
+    return Pol_.round(3), pol_
+
+
+BOOT_AGAINST = "확률 기반(P≥P*)"
+
+# ---------- 표본 의존성(a): 상위 10일(확률 기반 정책 비용 합 기준) 제외 ----------
+day_cost = pd.Series(pol[BOOT_AGAINST], index=days).groupby(level=0).sum().sort_values(ascending=False)
+top10_days = set(day_cost.head(10).index)
+mask_keep = ~pd.Series(days).isin(top10_days).to_numpy()
+print(f"\n[표본 의존성 a] '확률 기반' 비용 합이 가장 큰 상위 10일 제외: {sorted(top10_days)}")
+dec_keep = {k: w[mask_keep] for k, w in wait_dec.items()}
+Pol_top10, _ = policy_table(te[mask_keep], yte[mask_keep], dec_keep, wait_cost[mask_keep], bo, BOOT_AGAINST)
+print(Pol_top10.to_string(index=False))
+Pol_top10.to_csv(f"{a.out}/robust_top10_excluded.csv", index=False, encoding="utf-8-sig")
+
+# ---------- 표본 의존성(b): 2021 학습 / 2022 보정 / 2023 시험 롤링 검증 ----------
+tr2_end, ca2_end = pd.Timestamp("2021-12-31"), pd.Timestamp("2022-12-31")
+tr2 = D[D.t <= tr2_end - P]
+ca2 = D[(D.t >= tr2_end) & (D.t <= ca2_end - P)]
+te2 = D[(D.t >= ca2_end) & (D.t < pd.Timestamp("2024-01-01"))]
+print(f"\n[표본 의존성 b: 롤링 검증] train<= {tr2_end.date()} n={len(tr2)} | calib<= {ca2_end.date()} n={len(ca2)} | "
+      f"test(2023) n={len(te2)}")
+if len(tr2) > 0 and len(ca2) > 0 and len(te2) > 0:
+    params2 = dict(objective="binary", learning_rate=0.03, num_leaves=15, min_child_samples=50,
+                    feature_fraction=0.8, bagging_fraction=0.8, bagging_freq=1, lambda_l2=5.0, verbose=-1, seed=0)
+    gbm2 = lgb.train(params2, lgb.Dataset(tr2[X], tr2.y), 1500, valid_sets=[lgb.Dataset(ca2[X], ca2.y)],
+                      callbacks=[lgb.early_stopping(80, verbose=False)])
+    raw_ca2, raw_te2 = gbm2.predict(ca2[X]), gbm2.predict(te2[X])
+    iso2 = IsotonicRegression(out_of_bounds="clip", y_min=0.001, y_max=0.999).fit(raw_ca2, ca2.y)
+    p_lgb2 = iso2.predict(raw_te2)
+
+    lr_a2, iso_a2, sc_a2, imp_a2 = fit_lr_calibrated(tr2, ca2, ["ws", "gust", "H"], standardize=False)
+    p_lr_a2 = predict_lr(lr_a2, iso_a2, sc_a2, imp_a2, te2, ["ws", "gust", "H"])
+    lr_b2, iso_b2, sc_b2, imp_b2 = fit_lr_calibrated(tr2, ca2, X, standardize=True)
+    p_lr_b2 = predict_lr(lr_b2, iso_b2, sc_b2, imp_b2, te2, X)
+
+    clim2 = tr2.groupby("H").y.mean()
+    p_clim2 = te2.H.map(clim2).to_numpy()
+
+    trr2, car2 = tr2.dropna(subset=["tgt"]), ca2.dropna(subset=["tgt"])
+    reg2 = lgb.train(dict(objective="regression", learning_rate=0.03, num_leaves=15, min_child_samples=50,
+                          feature_fraction=0.8, lambda_l2=5.0, verbose=-1, seed=0),
+                     lgb.Dataset(trr2[X], trr2.tgt), 1500, valid_sets=[lgb.Dataset(car2[X], car2.tgt)],
+                     callbacks=[lgb.early_stopping(80, verbose=False)])
+    fc2 = reg2.predict(te2[X])
+
+    pstar_H2, _ = build_pstar_H(ca2, HOURS, dr, bo, la, DELAY)
+    pstar_arr2 = te2.H.map(pstar_H2).to_numpy()
+    yte2 = te2.y.to_numpy()
+    wait_cost2 = np.where(yte2 == 1, dr + DELAY * te2.wait_hours.to_numpy(), la + DELAY * te2.H.to_numpy())
+    dec2 = {
+        "항상 대기": np.ones(len(te2), bool),
+        "항상 통선": np.zeros(len(te2), bool),
+        "남은 시간 H만 보는 규칙(기후빈도≥P*)": p_clim2 >= pstar_arr2,
+        "단일 예측값(풍속 예보)": fc2 <= a.thr,
+        "현재값 유지(LR-a: 풍속·돌풍·H) 확률≥P*": p_lr_a2 >= pstar_arr2,
+        "현재값 유지(LR-b: 표준화 31특징) 확률≥P*": p_lr_b2 >= pstar_arr2,
+        "확률 기반(P≥P*)": p_lgb2 >= pstar_arr2,
+        "(참고) 정답 아는 경우": yte2 == 1,
+    }
+    Pol_roll, _ = policy_table(te2, yte2, dec2, wait_cost2, bo, BOOT_AGAINST)
+    print(Pol_roll.to_string(index=False))
+    Pol_roll.to_csv(f"{a.out}/robust_rolling_2023test.csv", index=False, encoding="utf-8-sig")
+else:
+    print("[경고] 롤링 검증용 데이터가 부족해 건너뜀")
+
 # ---------- 신뢰도 곡선 ----------
 try:
     import matplotlib; matplotlib.use("Agg")
