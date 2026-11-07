@@ -360,15 +360,30 @@ def policy_table(te_, yte_, decisions, wait_cost_, bo, boot_against, B=2000, see
     return Pol_.round(3), pol_
 
 
-# ---------- 표본 의존성(a): 상위 10일(확률 기반 정책 비용 합 기준) 제외 ----------
+# ---------- 표본 의존성(a-1): 상위 10일(확률 기반 정책 "비용 합" 기준) 제외 ----------
+# (기존 robust_top10_excluded.csv와 같은 방식. 파일명만 _by_cost로 바꿔 보존)
 day_cost = pd.Series(pol[BOOT_AGAINST], index=days).groupby(level=0).sum().sort_values(ascending=False)
-top10_days = set(day_cost.head(10).index)
-mask_keep = ~pd.Series(days).isin(top10_days).to_numpy()
-print(f"\n[표본 의존성 a] '확률 기반' 비용 합이 가장 큰 상위 10일 제외: {sorted(top10_days)}")
-dec_keep = {k: w[mask_keep] for k, w in wait_dec.items()}
-Pol_top10, _ = policy_table(te[mask_keep], yte[mask_keep], dec_keep, wait_cost[mask_keep], bo, BOOT_AGAINST)
-print(Pol_top10.to_string(index=False))
-Pol_top10.to_csv(f"{a.out}/robust_top10_excluded.csv", index=False, encoding="utf-8-sig")
+top10_days_cost = set(day_cost.head(10).index)
+mask_keep_cost = ~pd.Series(days).isin(top10_days_cost).to_numpy()
+print(f"\n[표본 의존성 a-1: 비용 기준] '확률 기반' 비용 합이 가장 큰 상위 10일 제외: {sorted(top10_days_cost)}")
+dec_keep_cost = {k: w[mask_keep_cost] for k, w in wait_dec.items()}
+Pol_top10_cost, _ = policy_table(te[mask_keep_cost], yte[mask_keep_cost], dec_keep_cost, wait_cost[mask_keep_cost],
+                                  bo, BOOT_AGAINST)
+print(Pol_top10_cost.to_string(index=False))
+Pol_top10_cost.to_csv(f"{a.out}/robust_top10_excluded_by_cost.csv", index=False, encoding="utf-8-sig")
+
+# ---------- 표본 의존성(a-2): 상위 10일(평가 "행 수"가 가장 많은 날, 정책과 무관) 제외 ----------
+day_rowcount = pd.Series(days).groupby(pd.Series(days)).size().sort_values(ascending=False)
+top10_days_rowcount = set(day_rowcount.head(10).index)
+mask_keep_rowcount = ~pd.Series(days).isin(top10_days_rowcount).to_numpy()
+print(f"\n[표본 의존성 a-2: 행 수 기준] 평가 행 수가 가장 많은 상위 10일 제외 "
+      f"(일별 건수: { {str(d): int(day_rowcount[d]) for d in sorted(top10_days_rowcount)} }): "
+      f"{sorted(top10_days_rowcount)}")
+dec_keep_rowcount = {k: w[mask_keep_rowcount] for k, w in wait_dec.items()}
+Pol_top10_rowcount, _ = policy_table(te[mask_keep_rowcount], yte[mask_keep_rowcount], dec_keep_rowcount,
+                                      wait_cost[mask_keep_rowcount], bo, BOOT_AGAINST)
+print(Pol_top10_rowcount.to_string(index=False))
+Pol_top10_rowcount.to_csv(f"{a.out}/robust_top10_excluded_by_rowcount.csv", index=False, encoding="utf-8-sig")
 
 # ---------- 표본 의존성(b): 2021 학습 / 2022 보정 / 2023 시험 롤링 검증 ----------
 tr2_end, ca2_end = pd.Timestamp("2021-12-31"), pd.Timestamp("2022-12-31")
