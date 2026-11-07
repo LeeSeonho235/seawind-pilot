@@ -246,6 +246,12 @@ wait_dec = {  # 정책별 '기다린다' 결정 여부
     "확률 기반(P≥P*)": p_lgb >= pstar_arr,
     "(참고) 정답 아는 경우": yte == 1,
 }
+# 확인: H규칙/LR-a/LR-b/확률기반이 모두 "같은" H별 Pstar_H(pstar_arr)로 대기 여부를 결정하는지.
+# wait_dec 구성에서 네 정책이 전부 같은 pstar_arr 변수(아래)를 비교에 쓰므로 코드상 보장된다.
+_shared_threshold_policies = ["남은 시간 H만 보는 규칙(기후빈도≥P*)", "현재값 유지(LR-a: 풍속·돌풍·H) 확률≥P*",
+                              "현재값 유지(LR-b: 표준화 31특징) 확률≥P*", "확률 기반(P≥P*)"]
+print(f"[확인] {_shared_threshold_policies} 네 정책은 모두 같은 pstar_arr(Pstar_H에서 유도, id={id(pstar_arr)})을 "
+      f"'대기' 결정 기준으로 쓴다. (단일 예측값 정책은 확률이 아니라 풍속 예보 자체를 thr와 비교하므로 제외)")
 pol = {k: np.where(w, wait_cost, bo) for k, w in wait_dec.items()}
 late_flag = {k: w & (yte == 0) for k, w in wait_dec.items()}
 boat_flag = {k: (~w) | (w & (yte == 0)) for k, w in wait_dec.items()}
@@ -327,6 +333,33 @@ for delay_s in (0, 1, 2):
 S_ = pd.DataFrame(sens).round(3)
 print("\n[민감도: 늦은 전환 비용 x 지연비용]"); print(S_.to_string(index=False))
 S_.to_csv(f"{a.out}/sensitivity.csv", index=False, encoding="utf-8-sig")
+
+# ---------- (신규) delay=0,1,2일 때 7개 정책 전체를 한 표로 ----------
+# sensitivity.csv는 late_cost도 같이 바꾸는 그리드라 보기 번거롭다. 실제 --late(a.late) 값에서만
+# delay=0,1,2를 비교하는 표를 따로 만든다. H규칙/LR-a/LR-b/확률기반은 위에서 확인한 같은 pstar_arr
+# 방식(H별 Pstar_H)을 delay별로 다시 구해 쓴다.
+delay_rows = []
+for delay_s in (0, 1, 2):
+    pstar_H_s, _ = build_pstar_H(ca, HOURS, dr, bo, la, delay_s)
+    pstar_arr_s = te.H.map(pstar_H_s).to_numpy()
+    wc = np.where(yte == 1, dr + delay_s * te.wait_hours.to_numpy(), la + delay_s * te.H.to_numpy())
+    dec_s = {
+        "항상 대기": np.ones(len(te), bool),
+        "항상 통선": np.zeros(len(te), bool),
+        "남은 시간 H만 보는 규칙(기후빈도≥P*)": p_clim >= pstar_arr_s,
+        "단일 예측값(풍속 예보)": fc <= a.thr,
+        "현재값 유지(LR-a: 풍속·돌풍·H) 확률≥P*": p_lr_a >= pstar_arr_s,
+        "현재값 유지(LR-b: 표준화 31특징) 확률≥P*": p_lr_b >= pstar_arr_s,
+        "확률 기반(P≥P*)": p_lgb >= pstar_arr_s,
+    }
+    row = dict(delay=delay_s)
+    for k, w in dec_s.items():
+        row[k] = np.where(w, wc, bo).mean()
+    delay_rows.append(row)
+Delay_tbl = pd.DataFrame(delay_rows).round(3)
+print(f"\n[신규] delay=0,1,2에서 전체 정책 비용 비교(late={la}, thr={a.thr})")
+print(Delay_tbl.to_string(index=False))
+Delay_tbl.to_csv(f"{a.out}/delay_all_policies.csv", index=False, encoding="utf-8-sig")
 
 
 def policy_table(te_, yte_, decisions, wait_cost_, bo, boot_against, B=2000, seed=0):
