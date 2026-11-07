@@ -12,6 +12,8 @@ import lightgbm as lgb
 from joblib import dump
 from sklearn.isotonic import IsotonicRegression
 from sklearn.linear_model import LogisticRegression
+from sklearn.preprocessing import StandardScaler
+from sklearn.impute import SimpleImputer
 from sklearn.metrics import roc_auc_score, brier_score_loss
 from features import compute_features, ws10_forward_mean, RUN
 
@@ -106,9 +108,37 @@ p_lgb = iso.predict(raw_te)
 # 기준선 1: 기후 빈도 (학습 기간 H별 비율)
 clim = tr.groupby("H").y.mean()
 p_clim = te.H.map(clim).to_numpy()
-# 기준선 2: 현재값 유지 (풍속·H만 쓰는 로지스틱)
-lr = LogisticRegression(max_iter=500).fit(tr[["ws", "gust", "H"]], tr.y)
-p_lr = lr.predict_proba(te[["ws", "gust", "H"]])[:, 1]
+
+
+def fit_lr_calibrated(tr_, ca_, cols, standardize=False):
+    """현재값 유지(LR) 기준선을 LightGBM과 같은 조건으로: 2022까지 학습 + 2023(ca) 구간에서
+    Isotonic 보정. LightGBM은 NaN을 자체 처리하지만 로지스틱 회귀는 못 받으므로 결측은
+    학습 분포의 중앙값으로 채운다."""
+    imputer = SimpleImputer(strategy="median").fit(tr_[cols])
+    Xtr, Xca = imputer.transform(tr_[cols]), imputer.transform(ca_[cols])
+    scaler = None
+    if standardize:
+        scaler = StandardScaler().fit(Xtr)
+        Xtr, Xca = scaler.transform(Xtr), scaler.transform(Xca)
+    lr = LogisticRegression(max_iter=2000).fit(Xtr, tr_.y)
+    raw_ca = lr.predict_proba(Xca)[:, 1]
+    iso = IsotonicRegression(out_of_bounds="clip", y_min=0.001, y_max=0.999).fit(raw_ca, ca_.y)
+    return lr, iso, scaler, imputer
+
+
+def predict_lr(lr, iso, scaler, imputer, df_, cols):
+    Xd = imputer.transform(df_[cols])
+    if scaler is not None:
+        Xd = scaler.transform(Xd)
+    return iso.predict(lr.predict_proba(Xd)[:, 1])
+
+
+# 기준선 2(a): 현재값 유지 - 풍속·돌풍·H만 쓰는 로지스틱(기존과 동일한 특징, Isotonic 보정 추가)
+lr_a, iso_a, sc_a, imp_a = fit_lr_calibrated(tr, ca, ["ws", "gust", "H"], standardize=False)
+p_lr_a = predict_lr(lr_a, iso_a, sc_a, imp_a, te, ["ws", "gust", "H"])
+# 기준선 2(b): 현재값 유지 - LightGBM과 같은 31개 특징(FEATS+H)을 표준화해서 쓰는 로지스틱
+lr_b, iso_b, sc_b, imp_b = fit_lr_calibrated(tr, ca, X, standardize=True)
+p_lr_b = predict_lr(lr_b, iso_b, sc_b, imp_b, te, X)
 
 def ece(y, p, bins=10):
     b = np.minimum((p * bins).astype(int), bins - 1)
@@ -117,7 +147,8 @@ def ece(y, p, bins=10):
 yte = te.y.to_numpy()
 ref = brier_score_loss(yte, p_clim)
 rep = []
-for name, p in [("기후빈도", p_clim), ("현재값유지(LR)", p_lr), ("LightGBM+보정", p_lgb), ("LightGBM(보정전)", raw_te)]:
+for name, p in [("기후빈도", p_clim), ("현재값유지(LR-a:풍속·돌풍·H)", p_lr_a), ("현재값유지(LR-b:표준화31특징)", p_lr_b),
+                ("LightGBM+보정", p_lgb), ("LightGBM(보정전)", raw_te)]:
     br = brier_score_loss(yte, p)
     rep.append(dict(model=name, brier=br, skill_vs_clim=1 - br / ref,
                     auc=roc_auc_score(yte, p) if len(set(yte)) > 1 else np.nan, ece=ece(yte, np.asarray(p))))
@@ -152,7 +183,8 @@ wait_dec = {  # 정책별 '기다린다' 결정 여부
     "항상 통선": np.zeros(len(te), bool),
     "남은 시간 H만 보는 규칙(기후빈도≥P*)": p_clim >= pstar,
     "단일 예측값(풍속 예보)": fc <= a.thr,
-    "현재값 유지(LR) 확률≥P*": p_lr >= pstar,
+    "현재값 유지(LR-a: 풍속·돌풍·H) 확률≥P*": p_lr_a >= pstar,
+    "현재값 유지(LR-b: 표준화 31특징) 확률≥P*": p_lr_b >= pstar,
     "확률 기반(P≥P*)": p_lgb >= pstar,
     "(참고) 정답 아는 경우": yte == 1,
 }
@@ -175,7 +207,8 @@ def boot(a_, b_, B=2000):
         ii = np.concatenate([dayidx[ud[j]] for j in s])
         diffs.append(a_[ii].mean() - b_[ii].mean())
     return np.percentile(diffs, [2.5, 97.5])
-for k in ["항상 대기", "항상 통선", "남은 시간 H만 보는 규칙(기후빈도≥P*)", "단일 예측값(풍속 예보)", "현재값 유지(LR) 확률≥P*"]:
+for k in ["항상 대기", "항상 통선", "남은 시간 H만 보는 규칙(기후빈도≥P*)", "단일 예측값(풍속 예보)",
+          "현재값 유지(LR-a: 풍속·돌풍·H) 확률≥P*", "현재값 유지(LR-b: 표준화 31특징) 확률≥P*"]:
     lo, hi = boot(pol["확률 기반(P≥P*)"], pol[k])
     Pol.loc[Pol.policy == k, "prob_minus_this_CI95"] = f"[{lo:.2f}, {hi:.2f}]"
 Pol = Pol.round(3)
@@ -191,7 +224,8 @@ for L in (20, 25, 30, 40, 60):
     wc = np.where(yte == 1, dr, L)
     sens.append(dict(late_cost=L, Pstar=round(ps, 3), always_wait=wc.mean(), always_boat=bo,
                      H_rule=np.where(p_clim >= ps, wc, bo).mean(), single=np.where(fc <= a.thr, wc, bo).mean(),
-                     LR=np.where(p_lr >= ps, wc, bo).mean(), prob=np.where(p_lgb >= ps, wc, bo).mean()))
+                     LR_a=np.where(p_lr_a >= ps, wc, bo).mean(), LR_b=np.where(p_lr_b >= ps, wc, bo).mean(),
+                     prob=np.where(p_lgb >= ps, wc, bo).mean()))
 S_ = pd.DataFrame(sens).round(3)
 print("\n[민감도: 늦은 전환 비용]"); print(S_.to_string(index=False))
 S_.to_csv(f"{a.out}/sensitivity.csv", index=False, encoding="utf-8-sig")
@@ -207,7 +241,8 @@ try:
     plt.rcParams["axes.unicode_minus"] = False
     fig, ax = plt.subplots(figsize=(5, 5))
     ax.plot([0, 1], [0, 1], "--", c="gray", lw=1)
-    for nm, p, c in [("LightGBM+보정", p_lgb, "#2f6fd6"), ("현재값유지(LR)", p_lr, "#d6772f")]:
+    for nm, p, c in [("LightGBM+보정", p_lgb, "#2f6fd6"), ("현재값유지(LR-a)", p_lr_a, "#d6772f"),
+                     ("현재값유지(LR-b)", p_lr_b, "#2fa65a")]:
         b = np.minimum((np.asarray(p) * 10).astype(int), 9)
         xs = [p[b == k].mean() for k in range(10) if (b == k).sum() > 10]
         ys = [yte[b == k].mean() for k in range(10) if (b == k).sum() > 10]
@@ -220,9 +255,10 @@ except Exception as ex:
 # ---------- 저장 ----------
 imp = pd.Series(gbm.feature_importance("gain"), index=X).sort_values(ascending=False)
 print("\n[중요 특징 상위 8]"); print((imp / imp.sum()).head(8).round(3).to_string())
-dump(dict(gbm=gbm, iso=iso, feats=X, thr=a.thr, pstar=pstar, costs=dict(drone=dr, boat=bo, late=la)), f"{a.out}/model.joblib")
+dump(dict(gbm=gbm, iso=iso, lr_a=lr_a, iso_a=iso_a, imp_a=imp_a, lr_b=lr_b, iso_b=iso_b, scaler_b=sc_b, imp_b=imp_b,
+          feats=X, thr=a.thr, pstar=pstar, costs=dict(drone=dr, boat=bo, late=la)), f"{a.out}/model.joblib")
 out = te[["t", "H", "ws", "gust", "y"]].copy()
-out["p_lgb"], out["p_clim"], out["p_persist"], out["fc_ws"] = p_lgb, p_clim, p_lr, fc
+out["p_lgb"], out["p_clim"], out["p_lr_a"], out["p_lr_b"], out["fc_ws"] = p_lgb, p_clim, p_lr_a, p_lr_b, fc
 out.to_csv(f"{a.out}/test_predictions.csv", index=False, encoding="utf-8-sig")
 json.dump(dict(thr=a.thr, pstar=pstar, train_end=str(tr_end), calib_end=str(ca_end), n_train=len(tr), n_calib=len(ca), n_test=len(te),
                test_days=int(len(ud)), files=len(files)), open(f"{a.out}/meta.json", "w"), ensure_ascii=False, indent=1)
