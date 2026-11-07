@@ -4,7 +4,16 @@
   python3 seawind_model.py "데이터폴더/MARINE_LH_984_MI_*.csv" --thr 12 --out out12
 
 입력: 기상청 오륙도(984) 1분 CSV (cp949). 여러 해를 한 번에 넣으면 된다.
-출력(out 폴더): metrics.csv, policy.csv, reliability.png, model.joblib, test_predictions.csv, summary.txt
+출력(out 폴더): metrics.csv, policy.csv, sensitivity.csv, reliability.png, model.joblib, test_predictions.csv
+
+--delay(만원/시간, 기본 0): 대기 비용에 지연 비용을 추가한다.
+  - 비행창이 열려 대기 성공: 비용 = drone + delay * (실제 대기 시간, 시간)
+  - 끝까지 못 열려 늦은 전환: 비용 = late + delay * H
+  delay=0이면 기존(지연비용 없음) 수식과 완전히 동일하다.
+
+P*(= 대기와 통선이 손익 같아지는 확률 임계값) 공식 (la-bo)/(la-dr)은 delay=0에서만 정확하다.
+delay>0이면 '열렸을 때 평균 대기 시간'이 필요해 H별로 다른 임계값(Pstar_H)을 쓴다. 아래
+build_pstar_H()의 설명과 실행 시 로그 참고.
 """
 import argparse, glob, json, os
 import numpy as np, pandas as pd
@@ -28,11 +37,13 @@ ap.add_argument("--calib_end", default=None)
 ap.add_argument("--drone", type=float, default=3.0)
 ap.add_argument("--boat", type=float, default=15.0)
 ap.add_argument("--late", type=float, default=25.0)
+ap.add_argument("--delay", type=float, default=0.0, help="대기 지연 비용 만원/시간 (기본 0=기존과 동일)")
 ap.add_argument("--out", default="out")
 ap.add_argument("--drop", default="", help="학습에서 뺄 특징(쉼표). 예: doy_sin,doy_cos")
 a = ap.parse_args()
 os.makedirs(a.out, exist_ok=True)
 HOURS = [int(x) for x in a.hours.split(",")]
+DELAY = a.delay
 
 # ---------- 로드 ----------
 files = sorted(glob.glob(a.glob))
@@ -54,6 +65,7 @@ cm = np.concatenate([[0], np.cumsum(~valid)])
 ok = np.zeros(n, bool)
 ok[: n - RUN + 1] = (cg[RUN:] - cg[: n - RUN + 1]) == RUN
 co = np.concatenate([[0], np.cumsum(ok)])
+onset_pos = np.flatnonzero(ok)  # 비행창(30분 연속 양호)이 "시작"되는 분 인덱스들
 
 # ---------- 특징 ----------
 F = compute_features(df, col=a.col, thr=a.thr, exc=exc, valid=valid)
@@ -72,11 +84,23 @@ for H in HOURS:
     pos = pos[(cm[pos + W + 1] - cm[pos]) == 0]             # 구간 내 결측 없음
     y = (co[pos + W - RUN + 2] - co[pos]) > 0               # s in [t, t+W-30]
     tgt = ws10_fwd[pos + W]
+    # 실제로 비행창이 열리기까지 걸린 시간(분): pos 이후 첫 onset 중 구간 [pos, pos+W-RUN+1] 안에 있는 것
+    upper = pos + W - RUN + 1
+    lo_idx = np.searchsorted(onset_pos, pos, side="left")
+    has_any = lo_idx < len(onset_pos)
+    lo_clamped = np.minimum(lo_idx, max(len(onset_pos) - 1, 0))
+    first_onset = np.where(has_any, onset_pos[lo_clamped], -1)
+    within = has_any & (first_onset >= pos) & (first_onset <= upper)
+    wait_min = np.where(within, (first_onset - pos).astype(float), np.nan)
     d = pd.DataFrame(Fv[pos], columns=FEATS)
-    d["H"], d["y"], d["tgt"], d["t"], d["pos"] = H, y.astype(int), tgt, df.index[pos], pos
+    d["H"], d["y"], d["tgt"], d["t"], d["pos"], d["wait_min"] = H, y.astype(int), tgt, df.index[pos], pos, wait_min
     rows.append(d)
 D = pd.concat(rows, ignore_index=True)
 D = D.dropna(subset=["ws", "ws_mean10", "ws_mean60"]).reset_index(drop=True)
+mismatch = int((D.y.astype(bool) != (~D.wait_min.isna())).sum())
+if mismatch:
+    print(f"[경고] y와 실제 대기시간 유무 불일치 {mismatch}건 (로직 점검 필요)")
+D["wait_hours"] = (D["wait_min"] / 60.0).fillna(0.0)
 print(f"samples={len(D)} positive_rate={D.y.mean():.3f}")
 print(D.groupby("H").y.agg(["count", "mean"]).round(3).T)
 
@@ -176,16 +200,50 @@ fc = reg.predict(te[X])
 
 # ---------- 정책 시뮬레이션 ----------
 dr, bo, la = a.drone, a.boat, a.late
-pstar = (la - bo) / (la - dr)
-wait_cost = np.where(yte == 1, dr, la)
+
+
+def build_pstar_H(ca_, HOURS_, dr, bo, la, delay):
+    """H별 대기/통선 손익분기 확률(Pstar_H) 계산.
+
+    delay==0: 모든 H에서 (la-bo)/(la-dr)와 동일한 상수값이 된다(기존 공식 그대로).
+    delay>0: '열렸을 때 평균 대기시간' w1(H)을 보정구간(ca)에서 추정해
+      E[비용|대기] = P*(dr+delay*w1(H)) + (1-P)*(la+delay*H) = bo
+    를 P에 대해 풀어 H별 임계값을 쓴다(단일 스칼라 P*는 쓸 수 없음).
+    """
+    w1 = {}
+    global_w1 = ca_.loc[ca_.y == 1, "wait_hours"].mean() if (ca_.y == 1).any() else 0.0
+    for H in HOURS_:
+        sub = ca_[(ca_.H == H) & (ca_.y == 1)]
+        w1[H] = sub.wait_hours.mean() if len(sub) > 0 else global_w1
+    pstar_H = {}
+    for H in HOURS_:
+        denom = (dr + delay * w1[H]) - (la + delay * H)
+        if denom >= 0:
+            print(f"[경고] H={H}: 지연비용이 너무 커서 대기 쪽 비용이 통선보다 작아지지 않음(denom={denom:.3f}). "
+                  f"Pstar_H 방향이 역전될 수 있음.")
+        pstar_H[H] = (bo - la - delay * H) / denom
+    return pstar_H, w1
+
+
+if DELAY > 0:
+    print(f"\n[지연비용 안내] --delay={DELAY} > 0 이므로 단일 P*(=(la-bo)/(la-dr)) 대신 H별 Pstar_H를 쓴다. "
+          f"Pstar_H는 보정구간(ca)에서 추정한 '열렸을 때 평균 대기시간'을 반영해 H마다 다르게 계산된다. "
+          f"(delay=0이면 모든 H에서 기존 스칼라 P*와 동일)")
+
+pstar_H, w1 = build_pstar_H(ca, HOURS, dr, bo, la, DELAY)
+pstar = pstar_H[HOURS[0]]  # delay=0이면 모든 H에서 동일(기존 스칼라 P*와 같음). 로그 출력용.
+pstar_arr = te.H.map(pstar_H).to_numpy()
+print(f"Pstar_H={ {h: round(v,4) for h,v in pstar_H.items()} }  "
+      f"(w1(H)=열렸을 때 평균 대기시간(h)={ {h: round(v,3) for h,v in w1.items()} })")
+wait_cost = np.where(yte == 1, dr + DELAY * te.wait_hours.to_numpy(), la + DELAY * te.H.to_numpy())
 wait_dec = {  # 정책별 '기다린다' 결정 여부
     "항상 대기": np.ones(len(te), bool),
     "항상 통선": np.zeros(len(te), bool),
-    "남은 시간 H만 보는 규칙(기후빈도≥P*)": p_clim >= pstar,
+    "남은 시간 H만 보는 규칙(기후빈도≥P*)": p_clim >= pstar_arr,
     "단일 예측값(풍속 예보)": fc <= a.thr,
-    "현재값 유지(LR-a: 풍속·돌풍·H) 확률≥P*": p_lr_a >= pstar,
-    "현재값 유지(LR-b: 표준화 31특징) 확률≥P*": p_lr_b >= pstar,
-    "확률 기반(P≥P*)": p_lgb >= pstar,
+    "현재값 유지(LR-a: 풍속·돌풍·H) 확률≥P*": p_lr_a >= pstar_arr,
+    "현재값 유지(LR-b: 표준화 31특징) 확률≥P*": p_lr_b >= pstar_arr,
+    "확률 기반(P≥P*)": p_lgb >= pstar_arr,
     "(참고) 정답 아는 경우": yte == 1,
 }
 pol = {k: np.where(w, wait_cost, bo) for k, w in wait_dec.items()}
@@ -212,22 +270,33 @@ for k in ["항상 대기", "항상 통선", "남은 시간 H만 보는 규칙(�
     lo, hi = boot(pol["확률 기반(P≥P*)"], pol[k])
     Pol.loc[Pol.policy == k, "prob_minus_this_CI95"] = f"[{lo:.2f}, {hi:.2f}]"
 Pol = Pol.round(3)
-print(f"\n[정책 비교] 비용단위=만원, P*={pstar:.3f}, 시험 주문 {len(te)}건, 시험 일수 {len(ud)}")
+print(f"\n[정책 비교] 비용단위=만원, delay={DELAY}, Pstar_H={ {h: round(v,3) for h,v in pstar_H.items()} }, "
+      f"시험 주문 {len(te)}건, 시험 일수 {len(ud)}")
 print(Pol.to_string(index=False))
 print("  (CI는 '확률 기반 − 해당 정책' 주문당 비용 차이의 95% 구간. 0보다 작고 0을 안 넘으면 확률 기반이 더 쌈)")
 Pol.to_csv(f"{a.out}/policy.csv", index=False, encoding="utf-8-sig")
 
-# 비용 가정 민감도: 늦은 전환 비용을 바꿔도 결론이 유지되는가
+# 비용 가정 민감도: 늦은 전환 비용 x 지연비용(delay)을 바꿔도 결론이 유지되는가
+# delay=0 행은 기존 수식과 동일. delay=1,2 행을 추가해 지연비용 가정에 대한 정책 비교 결론을 확인한다.
 sens = []
-for L in (20, 25, 30, 40, 60):
-    ps = (L - bo) / (L - dr)
-    wc = np.where(yte == 1, dr, L)
-    sens.append(dict(late_cost=L, Pstar=round(ps, 3), always_wait=wc.mean(), always_boat=bo,
-                     H_rule=np.where(p_clim >= ps, wc, bo).mean(), single=np.where(fc <= a.thr, wc, bo).mean(),
-                     LR_a=np.where(p_lr_a >= ps, wc, bo).mean(), LR_b=np.where(p_lr_b >= ps, wc, bo).mean(),
-                     prob=np.where(p_lgb >= ps, wc, bo).mean()))
+for delay_s in (0, 1, 2):
+    for L in (20, 25, 30, 40, 60):
+        pstar_H_s, _ = build_pstar_H(ca, HOURS, dr, bo, L, delay_s)
+        pstar_arr_s = te.H.map(pstar_H_s).to_numpy()
+        wc = np.where(yte == 1, dr + delay_s * te.wait_hours.to_numpy(), L + delay_s * te.H.to_numpy())
+        row = dict(delay=delay_s, late_cost=L)
+        row.update({f"Pstar_H{H}": round(pstar_H_s[H], 3) for H in HOURS})
+        row.update(dict(
+            always_wait=wc.mean(), always_boat=bo,
+            H_rule=np.where(p_clim >= pstar_arr_s, wc, bo).mean(),
+            single=np.where(fc <= a.thr, wc, bo).mean(),
+            LR_a=np.where(p_lr_a >= pstar_arr_s, wc, bo).mean(),
+            LR_b=np.where(p_lr_b >= pstar_arr_s, wc, bo).mean(),
+            prob=np.where(p_lgb >= pstar_arr_s, wc, bo).mean(),
+        ))
+        sens.append(row)
 S_ = pd.DataFrame(sens).round(3)
-print("\n[민감도: 늦은 전환 비용]"); print(S_.to_string(index=False))
+print("\n[민감도: 늦은 전환 비용 x 지연비용]"); print(S_.to_string(index=False))
 S_.to_csv(f"{a.out}/sensitivity.csv", index=False, encoding="utf-8-sig")
 
 # ---------- 신뢰도 곡선 ----------
@@ -256,10 +325,12 @@ except Exception as ex:
 imp = pd.Series(gbm.feature_importance("gain"), index=X).sort_values(ascending=False)
 print("\n[중요 특징 상위 8]"); print((imp / imp.sum()).head(8).round(3).to_string())
 dump(dict(gbm=gbm, iso=iso, lr_a=lr_a, iso_a=iso_a, imp_a=imp_a, lr_b=lr_b, iso_b=iso_b, scaler_b=sc_b, imp_b=imp_b,
-          feats=X, thr=a.thr, pstar=pstar, costs=dict(drone=dr, boat=bo, late=la)), f"{a.out}/model.joblib")
+          feats=X, thr=a.thr, pstar_H=pstar_H, w1=w1,
+          costs=dict(drone=dr, boat=bo, late=la, delay=DELAY)), f"{a.out}/model.joblib")
 out = te[["t", "H", "ws", "gust", "y"]].copy()
 out["p_lgb"], out["p_clim"], out["p_lr_a"], out["p_lr_b"], out["fc_ws"] = p_lgb, p_clim, p_lr_a, p_lr_b, fc
 out.to_csv(f"{a.out}/test_predictions.csv", index=False, encoding="utf-8-sig")
-json.dump(dict(thr=a.thr, pstar=pstar, train_end=str(tr_end), calib_end=str(ca_end), n_train=len(tr), n_calib=len(ca), n_test=len(te),
+json.dump(dict(thr=a.thr, delay=DELAY, pstar_H={str(k): v for k, v in pstar_H.items()},
+               train_end=str(tr_end), calib_end=str(ca_end), n_train=len(tr), n_calib=len(ca), n_test=len(te),
                test_days=int(len(ud)), files=len(files)), open(f"{a.out}/meta.json", "w"), ensure_ascii=False, indent=1)
 print("\nsaved ->", a.out)
