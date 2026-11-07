@@ -251,6 +251,7 @@ late_flag = {k: w & (yte == 0) for k, w in wait_dec.items()}
 boat_flag = {k: (~w) | (w & (yte == 0)) for k, w in wait_dec.items()}
 days = te.t.dt.date.to_numpy()
 ud = np.unique(days)
+BOOT_AGAINST = "확률 기반(P≥P*)"
 rng = np.random.default_rng(0)
 pol_rows = []
 for k, c in pol.items():
@@ -267,7 +268,7 @@ def boot(a_, b_, B=2000):
     return np.percentile(diffs, [2.5, 97.5])
 for k in ["항상 대기", "항상 통선", "남은 시간 H만 보는 규칙(기후빈도≥P*)", "단일 예측값(풍속 예보)",
           "현재값 유지(LR-a: 풍속·돌풍·H) 확률≥P*", "현재값 유지(LR-b: 표준화 31특징) 확률≥P*"]:
-    lo, hi = boot(pol["확률 기반(P≥P*)"], pol[k])
+    lo, hi = boot(pol[BOOT_AGAINST], pol[k])
     Pol.loc[Pol.policy == k, "prob_minus_this_CI95"] = f"[{lo:.2f}, {hi:.2f}]"
 Pol = Pol.round(3)
 print(f"\n[정책 비교] 비용단위=만원, delay={DELAY}, Pstar_H={ {h: round(v,3) for h,v in pstar_H.items()} }, "
@@ -275,6 +276,34 @@ print(f"\n[정책 비교] 비용단위=만원, delay={DELAY}, Pstar_H={ {h: roun
 print(Pol.to_string(index=False))
 print("  (CI는 '확률 기반 − 해당 정책' 주문당 비용 차이의 95% 구간. 0보다 작고 0을 안 넘으면 확률 기반이 더 쌈)")
 Pol.to_csv(f"{a.out}/policy.csv", index=False, encoding="utf-8-sig")
+
+# ---------- (신규) 확률 기반 vs LR-a/LR-b/H규칙 날짜단위 부트스트랩 95% CI ----------
+# 위 Pol의 prob_minus_this_CI95는 문자열이라 "0을 포함하는지"를 바로 못 본다.
+# 세 비교(LR-a, LR-b, H규칙)만 따로 뽑아 수치형 CI + 0 포함 여부를 csv로 남긴다.
+def bootstrap_ci_table(pol_, boot_against, compare_keys, days_, B=2000, seed=1):
+    ud_ = np.unique(days_)
+    dayidx_ = {d: np.where(days_ == d)[0] for d in ud_}
+    rng_ = np.random.default_rng(seed)
+    rows_ = []
+    for k in compare_keys:
+        diffs = []
+        for _ in range(B):
+            s = rng_.choice(len(ud_), len(ud_))
+            ii = np.concatenate([dayidx_[ud_[j]] for j in s])
+            diffs.append(pol_[boot_against][ii].mean() - pol_[k][ii].mean())
+        lo_, hi_ = np.percentile(diffs, [2.5, 97.5])
+        mean_diff = pol_[boot_against].mean() - pol_[k].mean()
+        rows_.append(dict(comparison=f"{boot_against} - {k}", mean_diff=mean_diff, ci_lo=lo_, ci_hi=hi_,
+                          contains_zero=bool(lo_ <= 0 <= hi_)))
+    return pd.DataFrame(rows_).round(4)
+
+
+CI_TARGETS = ["현재값 유지(LR-a: 풍속·돌풍·H) 확률≥P*", "현재값 유지(LR-b: 표준화 31특징) 확률≥P*",
+              "남은 시간 H만 보는 규칙(기후빈도≥P*)"]
+CI_tbl = bootstrap_ci_table(pol, BOOT_AGAINST, CI_TARGETS, days)
+print(f"\n[신규] 확률기반 vs LR-a/LR-b/H규칙 비용차이, 날짜단위 부트스트랩 95% CI (thr={a.thr})")
+print(CI_tbl.to_string(index=False))
+CI_tbl.to_csv(f"{a.out}/ci_vs_prob.csv", index=False, encoding="utf-8-sig")
 
 # 비용 가정 민감도: 늦은 전환 비용 x 지연비용(delay)을 바꿔도 결론이 유지되는가
 # delay=0 행은 기존 수식과 동일. delay=1,2 행을 추가해 지연비용 가정에 대한 정책 비교 결론을 확인한다.
@@ -330,8 +359,6 @@ def policy_table(te_, yte_, decisions, wait_cost_, bo, boot_against, B=2000, see
             Pol_.loc[Pol_.policy == k, "prob_minus_this_CI95"] = f"[{lo_:.2f}, {hi_:.2f}]"
     return Pol_.round(3), pol_
 
-
-BOOT_AGAINST = "확률 기반(P≥P*)"
 
 # ---------- 표본 의존성(a): 상위 10일(확률 기반 정책 비용 합 기준) 제외 ----------
 day_cost = pd.Series(pol[BOOT_AGAINST], index=days).groupby(level=0).sum().sort_values(ascending=False)
