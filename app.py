@@ -18,7 +18,7 @@ from joblib import load as joblib_load
 
 import features as feats
 
-st.set_page_config(page_title="SeaWind Pilot", layout="wide")
+st.set_page_config(page_title="SeaWind Pilot", layout="wide", initial_sidebar_state="expanded")
 
 # Deploy 버튼/메뉴를 화면에서 숨긴다 (시연 영상용). .streamlit/config.toml의 toolbarMode와 이중으로 적용.
 st.markdown(
