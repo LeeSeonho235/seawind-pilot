@@ -48,6 +48,7 @@ _setup_korean_font()
 DATA_GLOB = "해양 데이터/등표/*_MI_*.csv"
 OUT_DIRS = {10: "out10", 12: "out12"}
 HOURS = [1, 2, 3, 4, 6]
+H_OUT_OF_RANGE = "검증 범위 밖(H=1,2,3,4,6시간만 지원) — 판단 보류"
 COL = "풍속(m/s)"
 DECISIONS_CSV = "decisions.csv"
 FOOTER = "기준 풍속과 비용은 가정값이며, 실제 운항 결정에는 추가 검증이 필요합니다."
@@ -93,6 +94,8 @@ def pstar_of(drone, boat, late):
 
 
 def predict_p(model, F, pos, H):
+    if H not in HOURS:
+        raise ValueError(H_OUT_OF_RANGE)
     row = F.iloc[[pos]].copy()
     row["H"] = H
     X = model["feats"]
@@ -257,97 +260,100 @@ with tab1:
             with col2:
                 H = st.selectbox("판단 시점까지 남은 시간 H (시간)", HOURS, index=1)
 
-            day_times = sorted(t for t in df.index[mask2024] if t.date() == day)
-            # 너무 많으면 15분 간격으로 추려서 선택지 수를 줄인다
-            thin = [t for i, t in enumerate(day_times) if i == 0 or (t - day_times[i - 1]).total_seconds() >= 900]
-
-            show_incomplete = st.checkbox("구간 내 결측이 있는 시점도 포함(참고용)", value=False)
-
-            options, incomplete_options = [], []
-            for t in thin:
-                pos = df.index.get_loc(t)
-                p = predict_p(model, F, pos, H)
-                y, complete = feats.label_at(cm, co, pos, int(H), n)
-                rec = recommend(p, PSTAR)
-                if y is None:
-                    tag = "[판정불가]"
-                else:
-                    correct = (rec == "대기(비행 시도)" and y) or (rec == "통선 전환" and not y)
-                    tag = "[추천과 일치]" if correct else "[추천과 다름]"
-                entry = (t, pos, p, y, complete, rec, tag)
-                if y is None or not complete:
-                    incomplete_options.append(entry)
-                else:
-                    options.append(entry)
-
-            display_options = options + (incomplete_options if show_incomplete else [])
-
-            def fmt(o):
-                t, pos, p, y, complete, rec, tag = o
-                actual = "열림" if y else ("안 열림" if y is not None else "판정불가")
-                note = "" if complete or y is None else " (결측 참고)"
-                return f"{t.strftime('%H:%M')} {tag} P={p:.2f} 추천={rec} 실제={actual}{note}"
-
-            if not display_options:
-                st.warning("표시할 수 있는 시점이 없습니다. '결측 포함' 체크박스를 켜 보세요.")
+            if H not in HOURS:
+                st.warning(H_OUT_OF_RANGE)
             else:
-                choice = st.selectbox("시각 선택 (추천-결과 일치/불일치 사례 모두 포함)", display_options, format_func=fmt)
-                t, pos, p, y, complete, rec, tag = choice
+                day_times = sorted(t for t in df.index[mask2024] if t.date() == day)
+                # 너무 많으면 15분 간격으로 추려서 선택지 수를 줄인다
+                thin = [t for i, t in enumerate(day_times) if i == 0 or (t - day_times[i - 1]).total_seconds() >= 900]
 
-                wait_cost = p * drone + (1 - p) * late
-                boat_cost = boat
+                show_incomplete = st.checkbox("구간 내 결측이 있는 시점도 포함(참고용)", value=False)
 
-                c1, c2, c3, c4 = st.columns(4)
-                c1.metric("예측 확률 P (30분 비행창 열릴 확률)", f"{p:.3f}")
-                c2.metric("P* (임계값)", f"{PSTAR:.3f}")
-                c3.metric("대기 기대비용(만원)", f"{wait_cost:.2f}")
-                c4.metric("통선 비용(만원)", f"{boat_cost:.2f}")
-
-                st.pyplot(plot_window(df, valid, exc, COL, t, H, thr_main))
-
-                st.subheader(f"추천: {rec}")
-                st.write(reason_line(p, PSTAR, drone, boat, late))
-
-                st.divider()
-                st.subheader("같은 시점의 실제 결과")
-                if y is None:
-                    st.info("이 시점은 H시간 뒤 데이터가 부족해 실제 결과를 판정할 수 없습니다.")
-                else:
-                    actual_txt = "30분 비행창이 열렸음 (대기 성공)" if y else "30분 비행창이 열리지 않음 (통선/지연 발생)"
-                    st.write(f"**{actual_txt}**" + ("" if complete else " (구간 내 일부 결측 있음, 참고용)"))
-                    correct = (rec == "대기(비행 시도)" and y) or (rec == "통선 전환" and not y)
-                    if correct:
-                        st.success("추천과 결과가 같은 사례입니다.")
+                options, incomplete_options = [], []
+                for t in thin:
+                    pos = df.index.get_loc(t)
+                    p = predict_p(model, F, pos, H)
+                    y, complete = feats.label_at(cm, co, pos, int(H), n)
+                    rec = recommend(p, PSTAR)
+                    if y is None:
+                        tag = "[판정불가]"
                     else:
-                        st.warning("추천과 결과가 다른 사례입니다.")
-                    st.caption("확률이 P*에 가까우면 개별 결과는 달라질 수 있으며, 평균 비용으로 평가합니다.")
+                        correct = (rec == "대기(비행 시도)" and y) or (rec == "통선 전환" and not y)
+                        tag = "[추천과 일치]" if correct else "[추천과 다름]"
+                    entry = (t, pos, p, y, complete, rec, tag)
+                    if y is None or not complete:
+                        incomplete_options.append(entry)
+                    else:
+                        options.append(entry)
 
-                st.divider()
-                st.subheader("의사결정 기록")
-                manager = st.text_input("담당자", value="", placeholder="예: 운항관리자 김OO")
-                bcol1, bcol2 = st.columns(2)
-                approve = bcol1.button("승인", width="stretch")
-                hold = bcol2.button("보류", width="stretch")
-                if (approve or hold) and not manager.strip():
-                    st.warning("담당자를 입력해 주세요.")
-                elif approve or hold:
-                    append_decision(dict(
-                        기록시각=datetime.now().isoformat(timespec="seconds"),
-                        사건시각=t.isoformat(),
-                        thr=thr_main, H=int(H),
-                        P=round(p, 4), Pstar=round(PSTAR, 4),
-                        드론비용=drone, 통선비용=boat, 늦은전환비용=late,
-                        모델추천=rec,
-                        결정=("승인" if approve else "보류"),
-                        담당자=manager.strip(),
-                        실제결과=("열림" if y else ("안열림" if y is not None else "판정불가")),
-                    ))
-                    st.success("기록되었습니다.")
+                display_options = options + (incomplete_options if show_incomplete else [])
 
-                hist = load_decisions()
-                if not hist.empty:
-                    st.caption("누적 의사결정 기록")
-                    st.dataframe(hist, width="stretch")
+                def fmt(o):
+                    t, pos, p, y, complete, rec, tag = o
+                    actual = "열림" if y else ("안 열림" if y is not None else "판정불가")
+                    note = "" if complete or y is None else " (결측 참고)"
+                    return f"{t.strftime('%H:%M')} {tag} P={p:.2f} 추천={rec} 실제={actual}{note}"
+
+                if not display_options:
+                    st.warning("표시할 수 있는 시점이 없습니다. '결측 포함' 체크박스를 켜 보세요.")
+                else:
+                    choice = st.selectbox("시각 선택 (추천-결과 일치/불일치 사례 모두 포함)", display_options, format_func=fmt)
+                    t, pos, p, y, complete, rec, tag = choice
+
+                    wait_cost = p * drone + (1 - p) * late
+                    boat_cost = boat
+
+                    c1, c2, c3, c4 = st.columns(4)
+                    c1.metric("예측 확률 P (30분 비행창 열릴 확률)", f"{p:.3f}")
+                    c2.metric("P* (임계값)", f"{PSTAR:.3f}")
+                    c3.metric("대기 기대비용(만원)", f"{wait_cost:.2f}")
+                    c4.metric("통선 비용(만원)", f"{boat_cost:.2f}")
+
+                    st.pyplot(plot_window(df, valid, exc, COL, t, H, thr_main))
+
+                    st.subheader(f"추천: {rec}")
+                    st.write(reason_line(p, PSTAR, drone, boat, late))
+
+                    st.divider()
+                    st.subheader("같은 시점의 실제 결과")
+                    if y is None:
+                        st.info("이 시점은 H시간 뒤 데이터가 부족해 실제 결과를 판정할 수 없습니다.")
+                    else:
+                        actual_txt = "30분 비행창이 열렸음 (대기 성공)" if y else "30분 비행창이 열리지 않음 (통선/지연 발생)"
+                        st.write(f"**{actual_txt}**" + ("" if complete else " (구간 내 일부 결측 있음, 참고용)"))
+                        correct = (rec == "대기(비행 시도)" and y) or (rec == "통선 전환" and not y)
+                        if correct:
+                            st.success("추천과 결과가 같은 사례입니다.")
+                        else:
+                            st.warning("추천과 결과가 다른 사례입니다.")
+                        st.caption("확률이 P*에 가까우면 개별 결과는 달라질 수 있으며, 평균 비용으로 평가합니다.")
+
+                    st.divider()
+                    st.subheader("의사결정 기록")
+                    manager = st.text_input("담당자", value="", placeholder="예: 운항관리자 김OO")
+                    bcol1, bcol2 = st.columns(2)
+                    approve = bcol1.button("승인", width="stretch")
+                    hold = bcol2.button("보류", width="stretch")
+                    if (approve or hold) and not manager.strip():
+                        st.warning("담당자를 입력해 주세요.")
+                    elif approve or hold:
+                        append_decision(dict(
+                            기록시각=datetime.now().isoformat(timespec="seconds"),
+                            사건시각=t.isoformat(),
+                            thr=thr_main, H=int(H),
+                            P=round(p, 4), Pstar=round(PSTAR, 4),
+                            드론비용=drone, 통선비용=boat, 늦은전환비용=late,
+                            모델추천=rec,
+                            결정=("승인" if approve else "보류"),
+                            담당자=manager.strip(),
+                            실제결과=("열림" if y else ("안열림" if y is not None else "판정불가")),
+                        ))
+                        st.success("기록되었습니다.")
+
+                    hist = load_decisions()
+                    if not hist.empty:
+                        st.caption("누적 의사결정 기록")
+                        st.dataframe(hist, width="stretch")
 
 # ================= TAB 2 =================
 with tab2:
@@ -416,47 +422,50 @@ with tab3:
             dt_in = st.date_input("날짜(계절성 근사용)", value=datetime(2024, 9, 1))
             tm_in = st.time_input("시각(시간대 근사용)", value=datetime(2024, 9, 1, 12, 0).time())
 
-        X = model_sim["feats"]
-        row = {c: 0.0 for c in X}
-        row["ws"] = ws_in
-        row["gust"] = gust_in
-        row["gust_ratio"] = gust_in / max(ws_in, 0.5)
-        for w in (10, 30, 60, 180, 360):
-            row[f"ws_mean{w}"] = ws_in  # 근사: 현재 풍속으로 대체
-        for w in (10, 60, 360):
-            row[f"ws_max{w}"] = max(ws_in, gust_in)  # 근사
-        row["ws_std30"] = 0.0
-        row["ws_trend30"] = 0.0
-        row["ws_trend120"] = 0.0
-        row["gust_max60"] = gust_in
-        row["exc_share60"] = 1.0 if ws_in > thr_sim else 0.0
-        row["exc_share360"] = 1.0 if ws_in > thr_sim else 0.0
-        row["exc_run"] = 30.0 if ws_in > thr_sim else 0.0  # 근사
-        row["since_exc"] = 0.0 if ws_in > thr_sim else 999.0  # 근사
-        row["pres"] = pres_in
-        row["pres_d1h"] = 0.0
-        row["pres_d3h"] = 0.0
-        row["temp"] = temp_in
-        row["hum"] = hum_in
-        r = np.deg2rad(wd_in)
-        row["wd_sin"], row["wd_cos"] = np.sin(r), np.cos(r)
-        hod = tm_in.hour + tm_in.minute / 60
-        row["hod_sin"], row["hod_cos"] = np.sin(2 * np.pi * hod / 24), np.cos(2 * np.pi * hod / 24)
-        doy = pd.Timestamp(dt_in).dayofyear
-        row["doy_sin"], row["doy_cos"] = np.sin(2 * np.pi * doy / 366), np.cos(2 * np.pi * doy / 366)
-        row["H"] = H_in
+        if H_in not in HOURS:
+            st.warning(H_OUT_OF_RANGE)
+        else:
+            X = model_sim["feats"]
+            row = {c: 0.0 for c in X}
+            row["ws"] = ws_in
+            row["gust"] = gust_in
+            row["gust_ratio"] = gust_in / max(ws_in, 0.5)
+            for w in (10, 30, 60, 180, 360):
+                row[f"ws_mean{w}"] = ws_in  # 근사: 현재 풍속으로 대체
+            for w in (10, 60, 360):
+                row[f"ws_max{w}"] = max(ws_in, gust_in)  # 근사
+            row["ws_std30"] = 0.0
+            row["ws_trend30"] = 0.0
+            row["ws_trend120"] = 0.0
+            row["gust_max60"] = gust_in
+            row["exc_share60"] = 1.0 if ws_in > thr_sim else 0.0
+            row["exc_share360"] = 1.0 if ws_in > thr_sim else 0.0
+            row["exc_run"] = 30.0 if ws_in > thr_sim else 0.0  # 근사
+            row["since_exc"] = 0.0 if ws_in > thr_sim else 999.0  # 근사
+            row["pres"] = pres_in
+            row["pres_d1h"] = 0.0
+            row["pres_d3h"] = 0.0
+            row["temp"] = temp_in
+            row["hum"] = hum_in
+            r = np.deg2rad(wd_in)
+            row["wd_sin"], row["wd_cos"] = np.sin(r), np.cos(r)
+            hod = tm_in.hour + tm_in.minute / 60
+            row["hod_sin"], row["hod_cos"] = np.sin(2 * np.pi * hod / 24), np.cos(2 * np.pi * hod / 24)
+            doy = pd.Timestamp(dt_in).dayofyear
+            row["doy_sin"], row["doy_cos"] = np.sin(2 * np.pi * doy / 366), np.cos(2 * np.pi * doy / 366)
+            row["H"] = H_in
 
-        rowdf = pd.DataFrame([row])[X]
-        raw = model_sim["gbm"].predict(rowdf)
-        p_sim = float(model_sim["iso"].predict(raw)[0])
+            rowdf = pd.DataFrame([row])[X]
+            raw = model_sim["gbm"].predict(rowdf)
+            p_sim = float(model_sim["iso"].predict(raw)[0])
 
-        st.warning("**근사값**입니다 (돌풍비율·추세·초과지속시간 등 세부 특징은 단순 대입으로 추정했습니다).")
-        c1, c2, c3 = st.columns(3)
-        wait_cost_sim = p_sim * drone + (1 - p_sim) * late
-        c1.metric("P (근사)", f"{p_sim:.3f}")
-        c2.metric("P*", f"{PSTAR:.3f}")
-        c3.metric("추천", recommend(p_sim, PSTAR))
-        st.write(reason_line(p_sim, PSTAR, drone, boat, late))
+            st.warning("**근사값**입니다 (돌풍비율·추세·초과지속시간 등 세부 특징은 단순 대입으로 추정했습니다).")
+            c1, c2, c3 = st.columns(3)
+            wait_cost_sim = p_sim * drone + (1 - p_sim) * late
+            c1.metric("P (근사)", f"{p_sim:.3f}")
+            c2.metric("P*", f"{PSTAR:.3f}")
+            c3.metric("추천", recommend(p_sim, PSTAR))
+            st.write(reason_line(p_sim, PSTAR, drone, boat, late))
 
 st.divider()
 st.caption(FOOTER)
