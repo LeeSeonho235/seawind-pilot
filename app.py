@@ -20,14 +20,20 @@ import features as feats
 
 st.set_page_config(page_title="SeaWind Pilot", layout="wide", initial_sidebar_state="expanded")
 
-# Deploy 버튼/메뉴를 화면에서 숨긴다 (시연 영상용). .streamlit/config.toml의 toolbarMode와 이중으로 적용.
+# Deploy 버튼과 메인 메뉴만 숨기고 사이드바 열기/닫기 버튼은 표시한다.
 st.markdown(
     """
     <style>
-    #MainMenu {visibility: hidden;}
-    [data-testid="stToolbar"] {visibility: hidden;}
-    [data-testid="stDecoration"] {visibility: hidden;}
-    .stAppDeployButton {display: none;}
+    #MainMenu,
+    .stAppDeployButton,
+    [data-testid="stAppDeployButton"] {display: none;}
+    [data-testid="stExpandSidebarButton"],
+    [data-testid="stSidebarCollapseButton"],
+    [data-testid="collapsedControl"] {
+        display: flex !important;
+        visibility: visible !important;
+        opacity: 1 !important;
+    }
     </style>
     """,
     unsafe_allow_html=True,
