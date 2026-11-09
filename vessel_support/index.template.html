@@ -1,0 +1,209 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SeaWind Pilot - 상황기반 배송 의사결정</title>
+<style>
+  :root { color-scheme: light; }
+  body { font-family: -apple-system, "Apple SD Gothic Neo", "Malgun Gothic", sans-serif;
+         margin: 0; padding: 0 16px 40px; max-width: 980px; margin-left: auto; margin-right: auto;
+         color: #1c2430; background: #f6f7f9; }
+  h1 { font-size: 1.4rem; margin: 20px 0 4px; }
+  h2 { font-size: 1.05rem; margin: 28px 0 8px; border-top: 1px solid #dde1e6; padding-top: 16px; }
+  .banner { background: #fff4e5; border: 1px solid #e8b96a; border-radius: 8px; padding: 10px 14px;
+            font-size: 0.85rem; line-height: 1.5; margin: 10px 0; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px 18px; }
+  .field { background: #fff; border: 1px solid #dde1e6; border-radius: 8px; padding: 8px 12px; }
+  .field label { display: block; font-size: 0.78rem; color: #596273; margin-bottom: 4px; }
+  .field .row { display: flex; align-items: center; gap: 8px; }
+  .field output { font-size: 0.82rem; font-weight: 600; min-width: 48px; text-align: right; }
+  input[type=range] { width: 100%; }
+  .toggles { display: flex; flex-wrap: wrap; gap: 14px; font-size: 0.85rem; }
+  .toggles label { display: flex; align-items: center; gap: 6px; }
+  button { background: #2f6fd6; color: #fff; border: none; border-radius: 6px; padding: 8px 14px;
+           font-size: 0.85rem; cursor: pointer; }
+  button.secondary { background: #596273; }
+  table { width: 100%; border-collapse: collapse; background: #fff; font-size: 0.85rem; }
+  table th, table td { border: 1px solid #dde1e6; padding: 6px 8px; text-align: right; }
+  table th:first-child, table td:first-child { text-align: left; }
+  tr.excluded td { color: #9aa5b1; text-decoration: line-through; }
+  tr.winner td { background: #e9f1ff; font-weight: 600; }
+  .card { background: #fff; border: 1px solid #dde1e6; border-radius: 8px; padding: 14px 16px; }
+  .badge { display: inline-block; padding: 3px 9px; border-radius: 999px; font-size: 0.78rem; font-weight: 600; }
+  .badge.uncertain { background: #fde2e1; color: #a12d27; }
+  .badge.ok { background: #e4f3e6; color: #1f7a33; }
+  canvas { border: 1px solid #dde1e6; border-radius: 6px; background: #fff; }
+  .legend { display: flex; gap: 14px; font-size: 0.78rem; flex-wrap: wrap; margin-top: 6px; }
+  .legend span.sw { display: inline-block; width: 11px; height: 11px; border-radius: 2px; margin-right: 4px; vertical-align: -1px; }
+  footer { margin-top: 30px; font-size: 0.76rem; color: #596273; line-height: 1.6; }
+  #presetCheck { font-size: 0.85rem; margin-top: 8px; }
+</style>
+</head>
+<body>
+<h1>SeaWind Pilot - 부산항 고장 선박 지원 의사결정(시연 MVP)</h1>
+<div class="banner">
+  모의 관제 정보와 운영자 입력을 사용하며, 실제 관제망에 연결되어 있지 않습니다.<br>
+  기상 확률(p_h)은 기상청 오륙도 등표(984) 1분 자료로 학습한 기존 모델의 2024 테스트 기간 예측
+  요약이며, 나머지 시간·비용·무게 값은 모두 가정값입니다.
+</div>
+
+<h2>입력</h2>
+<div class="grid" id="inputGrid"></div>
+<div class="toggles" id="toggleGrid" style="margin-top:10px;"></div>
+<div style="margin-top:12px;">
+  <button id="presetA">상황 A (드론 우선이 이기는 조건)</button>
+  <button id="presetB" class="secondary">상황 B (보트가 이기는 조건)</button>
+  <button id="presetCheckBtn" class="secondary">A≠B 자동 점검</button>
+  <div id="presetCheck"></div>
+</div>
+
+<h2>계획 비교</h2>
+<table id="planTable"></table>
+
+<h2>추천</h2>
+<div class="card">
+  <div id="winnerTitle" style="font-size:1.05rem; font-weight:700; margin-bottom:6px;"></div>
+  <ul id="reasonLines" style="margin:10px 0 0; padding-left: 20px; line-height:1.6;"></ul>
+</div>
+
+<footer>
+  모의 관제 정보와 운영자 입력 사용, 실제 관제망 연결 아님.<br>
+  기상 확률: 기상청 오륙도 등표(984) 1분 자료로 학습한 기존 모델의 2024 테스트 기간 예측 요약, 나머지는 가정값입니다.
+</footer>
+
+<script id="engine-source">/*__ENGINE_JS__*/</script>
+<script id="config-source">/*__CONFIG_JS__*/</script>
+<script id="phtable-source">var PH_TABLE_THR10 = /*__PH_TABLE_JSON__*/;</script>
+<script>
+(function () {
+  "use strict";
+  var E = window.SeaWindEngine;
+  var CONFIG = window.SEAWIND_CONFIG || SEAWIND_CONFIG;
+
+  var FIELDS = [
+    { key: "partWeightKg", label: "부품 무게 (kg)", type: "range", min: 0, max: 15, step: 0.5, default: 2 },
+    { key: "pFix", label: "p_fix (드론 인계 후 교체 성공확률)", type: "range", min: 0, max: 1, step: 0.05, default: 0.8 },
+    { key: "currentWindSpeed", label: "현재 풍속 (m/s)", type: "range", min: 0, max: 25, step: 0.5, default: 11 },
+    { key: "hMaxHours", label: "H_max (대기 허용 상한, h)", type: "range", min: 0, max: 6, step: 0.5, default: 6 },
+    { key: "droneTimeHours", label: "드론 시간(이동+인계+교체+점검, h)", type: "range", min: 0, max: 10, step: 0.25, default: 1 },
+    { key: "boatTimeHours", label: "보트 정비팀 시간(준비+이동+접현+작업, h)", type: "range", min: 0, max: 15, step: 0.25, default: 4 },
+    { key: "tugTimeHours", label: "예인 시간(준비+이동+접현+작업, h)", type: "range", min: 0, max: 20, step: 0.25, default: 10 },
+    { key: "tugToDroneCostRatio", label: "예인/드론 비용비율", type: "range", min: 0, max: 10, step: 0.25, default: 3 },
+    { key: "trafficImpactRange", label: "통항 영향 범위(표시용, 랭킹 미사용)", type: "range", min: 0, max: 5, step: 0.5, default: 1 },
+  ];
+  var TOGGLES = [
+    { key: "onboardRepairPossible", label: "선내 정비 가능", default: false },
+    { key: "droneApprovalZoneOk", label: "드론 승인구역 내/접근 가능", default: true },
+    { key: "tugAvailabilityKnown", label: "예인 가용성 확인됨", default: true },
+    { key: "emergency", label: "비상 상태", default: false },
+  ];
+  var PRESET_A = { partWeightKg: 2, pFix: 0.95, currentWindSpeed: 9, hMaxHours: 6, droneTimeHours: 0.5,
+    boatTimeHours: 5, tugTimeHours: 10, tugToDroneCostRatio: 4, trafficImpactRange: 1,
+    onboardRepairPossible: false, droneApprovalZoneOk: true, tugAvailabilityKnown: true, emergency: false };
+  var PRESET_B = { partWeightKg: 2, pFix: 0.2, currentWindSpeed: 13, hMaxHours: 1, droneTimeHours: 2,
+    boatTimeHours: 1.5, tugTimeHours: 10, tugToDroneCostRatio: 6, trafficImpactRange: 1,
+    onboardRepairPossible: false, droneApprovalZoneOk: true, tugAvailabilityKnown: true, emergency: false };
+
+  var PLAN_COLOR = { drone_first: "#2f6fd6", boat_team: "#9aa5b1", tug: "#d6772f", drone_tug: "#2fa65a" };
+  var PLAN_LABEL = { drone_first: "드론 우선", boat_team: "보트 정비팀", tug: "예인", drone_tug: "드론+예인 병행" };
+
+  var state = {};
+  FIELDS.forEach(function (f) { state[f.key] = f.default; });
+  TOGGLES.forEach(function (t) { state[t.key] = t.default; });
+
+  function buildInputs() {
+    return Object.assign({}, state, { phTable: PH_TABLE_THR10, config: CONFIG });
+  }
+
+  // ---------- 입력 UI 렌더 ----------
+  var inputGrid = document.getElementById("inputGrid");
+  FIELDS.forEach(function (f) {
+    var div = document.createElement("div");
+    div.className = "field";
+    div.innerHTML = '<label>' + f.label + '</label><div class="row">' +
+      '<input type="range" min="' + f.min + '" max="' + f.max + '" step="' + f.step + '" value="' + f.default + '" id="in_' + f.key + '">' +
+      '<output id="out_' + f.key + '"></output></div>';
+    inputGrid.appendChild(div);
+    var input = div.querySelector("input");
+    var out = div.querySelector("output");
+    function sync() { out.textContent = Number(input.value).toFixed(2); state[f.key] = Number(input.value); render(); }
+    input.addEventListener("input", sync);
+    sync();
+  });
+
+  var toggleGrid = document.getElementById("toggleGrid");
+  TOGGLES.forEach(function (t) {
+    var label = document.createElement("label");
+    label.innerHTML = '<input type="checkbox" id="chk_' + t.key + '"' + (t.default ? " checked" : "") + '> ' + t.label;
+    toggleGrid.appendChild(label);
+    var chk = label.querySelector("input");
+    chk.addEventListener("change", function () { state[t.key] = chk.checked; render(); });
+  });
+
+  function applyPreset(preset) {
+    Object.keys(preset).forEach(function (k) {
+      state[k] = preset[k];
+      var rangeEl = document.getElementById("in_" + k);
+      if (rangeEl) { rangeEl.value = preset[k]; document.getElementById("out_" + k).textContent = Number(preset[k]).toFixed(2); }
+      var chkEl = document.getElementById("chk_" + k);
+      if (chkEl) chkEl.checked = preset[k];
+    });
+    render();
+  }
+  document.getElementById("presetA").addEventListener("click", function () { applyPreset(PRESET_A); });
+  document.getElementById("presetB").addEventListener("click", function () { applyPreset(PRESET_B); });
+  document.getElementById("presetCheckBtn").addEventListener("click", function () {
+    var resA = E.evaluate(Object.assign({}, PRESET_A, { phTable: PH_TABLE_THR10, config: CONFIG }));
+    var resB = E.evaluate(Object.assign({}, PRESET_B, { phTable: PH_TABLE_THR10, config: CONFIG }));
+    var pass = resA.winner && resB.winner && resA.winner.id !== resB.winner.id;
+    document.getElementById("presetCheck").innerHTML =
+      '<span class="badge ' + (pass ? "ok" : "uncertain") + '">' +
+      (pass ? "통과: A=" + PLAN_LABEL[resA.winner.id] + " / B=" + PLAN_LABEL[resB.winner.id]
+            : "실패: A와 B의 추천이 같거나 계산되지 않음") + '</span>';
+  });
+
+  // ---------- 계획 비교표 ----------
+  function renderPlanTable(result) {
+    var table = document.getElementById("planTable");
+    var winnerId = result.winner ? result.winner.id : null;
+    var rows = ["<tr><th>계획</th><th>제외/이유</th><th>자체복구(h)</th><th>통항영향해소(h)</th><th>의사결정비용(지수)</th></tr>"];
+    if (result.emergency) {
+      table.innerHTML = rows[0] + '<tr><td colspan="5">비상 상태 - 비교 중단, 비상 대응 절차를 따르세요.</td></tr>';
+      return;
+    }
+    result.plans.forEach(function (p) {
+      var cls = p.excluded ? "excluded" : (p.id === winnerId ? "winner" : "");
+      rows.push('<tr class="' + cls + '"><td>' + p.label + '</td><td>' + (p.excluded ? p.reason : "-") + '</td><td>' +
+        (p.excluded ? "-" : p.selfRecoveryHours.toFixed(2)) + '</td><td>' +
+        (p.excluded ? "-" : p.trafficResolveHours.toFixed(2)) + '</td><td>' +
+        (p.excluded ? "-" : p.costIndex.toFixed(2)) + '</td></tr>');
+    });
+    table.innerHTML = rows.join("");
+  }
+
+  function renderRecommendation(result) {
+    var title = document.getElementById("winnerTitle");
+    var ul = document.getElementById("reasonLines");
+    if (result.emergency) {
+      title.textContent = "비상 대응";
+      ul.innerHTML = "<li>비상 상태라 계획 비교를 중단했습니다.</li>";
+      return;
+    }
+    title.textContent = result.winner ? PLAN_LABEL[result.winner.id] : "추천 불가(모든 계획 제외)";
+    ul.innerHTML = result.reasonLines.map(function (l) { return "<li>" + l + "</li>"; }).join("");
+  }
+
+  function render() {
+    var inputs = buildInputs();
+    var result = inputs.emergency ? { emergency: true, plans: [], winner: null, uncertain: false,
+      reasonLines: ["비상 상태라 계획 비교를 중단했습니다."] } : E.evaluate(inputs);
+    renderPlanTable(result);
+    renderRecommendation(result);
+  }
+
+  render();
+})();
+</script>
+</body>
+</html>

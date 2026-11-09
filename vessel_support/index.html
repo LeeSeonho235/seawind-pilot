@@ -1,0 +1,768 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SeaWind Pilot - 상황기반 배송 의사결정</title>
+<style>
+  :root { color-scheme: light; }
+  body { font-family: -apple-system, "Apple SD Gothic Neo", "Malgun Gothic", sans-serif;
+         margin: 0; padding: 0 16px 40px; max-width: 980px; margin-left: auto; margin-right: auto;
+         color: #1c2430; background: #f6f7f9; }
+  h1 { font-size: 1.4rem; margin: 20px 0 4px; }
+  h2 { font-size: 1.05rem; margin: 28px 0 8px; border-top: 1px solid #dde1e6; padding-top: 16px; }
+  .banner { background: #fff4e5; border: 1px solid #e8b96a; border-radius: 8px; padding: 10px 14px;
+            font-size: 0.85rem; line-height: 1.5; margin: 10px 0; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px 18px; }
+  .field { background: #fff; border: 1px solid #dde1e6; border-radius: 8px; padding: 8px 12px; }
+  .field label { display: block; font-size: 0.78rem; color: #596273; margin-bottom: 4px; }
+  .field .row { display: flex; align-items: center; gap: 8px; }
+  .field output { font-size: 0.82rem; font-weight: 600; min-width: 48px; text-align: right; }
+  input[type=range] { width: 100%; }
+  .toggles { display: flex; flex-wrap: wrap; gap: 14px; font-size: 0.85rem; }
+  .toggles label { display: flex; align-items: center; gap: 6px; }
+  button { background: #2f6fd6; color: #fff; border: none; border-radius: 6px; padding: 8px 14px;
+           font-size: 0.85rem; cursor: pointer; }
+  button.secondary { background: #596273; }
+  table { width: 100%; border-collapse: collapse; background: #fff; font-size: 0.85rem; }
+  table th, table td { border: 1px solid #dde1e6; padding: 6px 8px; text-align: right; }
+  table th:first-child, table td:first-child { text-align: left; }
+  tr.excluded td { color: #9aa5b1; text-decoration: line-through; }
+  tr.winner td { background: #e9f1ff; font-weight: 600; }
+  .card { background: #fff; border: 1px solid #dde1e6; border-radius: 8px; padding: 14px 16px; }
+  .badge { display: inline-block; padding: 3px 9px; border-radius: 999px; font-size: 0.78rem; font-weight: 600; }
+  .badge.uncertain { background: #fde2e1; color: #a12d27; }
+  .badge.ok { background: #e4f3e6; color: #1f7a33; }
+  canvas { border: 1px solid #dde1e6; border-radius: 6px; background: #fff; }
+  .legend { display: flex; gap: 14px; font-size: 0.78rem; flex-wrap: wrap; margin-top: 6px; }
+  .legend span.sw { display: inline-block; width: 11px; height: 11px; border-radius: 2px; margin-right: 4px; vertical-align: -1px; }
+  footer { margin-top: 30px; font-size: 0.76rem; color: #596273; line-height: 1.6; }
+  #presetCheck { font-size: 0.85rem; margin-top: 8px; }
+</style>
+</head>
+<body>
+<h1>SeaWind Pilot - 부산항 고장 선박 지원 의사결정(시연 MVP)</h1>
+<div class="banner">
+  모의 관제 정보와 운영자 입력을 사용하며, 실제 관제망에 연결되어 있지 않습니다.<br>
+  기상 확률(p_h)은 기상청 오륙도 등표(984) 1분 자료로 학습한 기존 모델의 2024 테스트 기간 예측
+  요약이며, 나머지 시간·비용·무게 값은 모두 가정값입니다.
+</div>
+
+<h2>입력</h2>
+<div class="grid" id="inputGrid"></div>
+<div class="toggles" id="toggleGrid" style="margin-top:10px;"></div>
+<div style="margin-top:12px;">
+  <button id="presetA">상황 A (드론 우선이 이기는 조건)</button>
+  <button id="presetB" class="secondary">상황 B (보트가 이기는 조건)</button>
+  <button id="presetCheckBtn" class="secondary">A≠B 자동 점검</button>
+  <div id="presetCheck"></div>
+</div>
+
+<h2>계획 비교</h2>
+<table id="planTable"></table>
+
+<h2>추천</h2>
+<div class="card">
+  <div id="winnerTitle" style="font-size:1.05rem; font-weight:700; margin-bottom:6px;"></div>
+  <ul id="reasonLines" style="margin:10px 0 0; padding-left: 20px; line-height:1.6;"></ul>
+</div>
+
+<footer>
+  모의 관제 정보와 운영자 입력 사용, 실제 관제망 연결 아님.<br>
+  기상 확률: 기상청 오륙도 등표(984) 1분 자료로 학습한 기존 모델의 2024 테스트 기간 예측 요약, 나머지는 가정값입니다.
+</footer>
+
+<script id="engine-source">/*
+ * SeaWind Pilot - 부산항 고장 선박 지원 의사결정 엔진 (시연 MVP).
+ *
+ * 입력 풍속이 기준(10 m/s, p_h 조회표와 동일)을 넘었을 때 "드론 우선", "보트 정비팀",
+ * "예인", "드론+예인 병행" 4개 계획을 비교해 추천한다. 모든 계산은 기대값(expected value)
+ * 근사이며, 모의 데모용 가정값을 많이 포함한다(화면 고지문 참고).
+ *
+ * 브라우저 <script>와 node require 양쪽에서 쓰도록 UMD 없이 파일 끝에서 분기한다.
+ */
+
+var HOURS = [1, 2, 3, 4, 6];
+
+/** p_h 조회표(data/ph_table_thr10.json의 rows)에서 현재 풍속이 속한 행을 찾는다. */
+function findPhRow(phTable, ws) {
+  var rows = phTable.rows;
+  for (var i = 0; i < rows.length; i++) {
+    var r = rows[i];
+    if (ws >= r.ws_lo && ws < r.ws_hi) return r;
+  }
+  // 범위 밖(10 m/s 미만 또는 표 최대치 이상)이면 가장 가까운 행으로 clamp.
+  return ws < rows[0].ws_lo ? rows[0] : rows[rows.length - 1];
+}
+
+/** 행의 H별 p_mean_mono를 (0,0),(1,p1),(2,p2),(3,p3),(4,p4),(6,p6) 점으로 변환한다. */
+function pOpenPoints(row) {
+  var pts = [{ h: 0, p: 0 }];
+  for (var i = 0; i < HOURS.length; i++) {
+    var H = HOURS[i];
+    var cell = row.H[String(H)];
+    pts.push({ h: H, p: cell && cell.n > 0 ? cell.p_mean_mono : pts[pts.length - 1].p });
+  }
+  return pts;
+}
+
+/** 구간선형보간. h는 [0, 마지막 포인트] 밖이면 clamp. */
+function interpLinear(points, h) {
+  if (h <= points[0].h) return points[0].p;
+  var last = points[points.length - 1];
+  if (h >= last.h) return last.p;
+  for (var i = 0; i < points.length - 1; i++) {
+    var a = points[i], b = points[i + 1];
+    if (h >= a.h && h <= b.h) {
+      var t = (h - a.h) / (b.h - a.h);
+      return a.p + t * (b.p - a.p);
+    }
+  }
+  return last.p;
+}
+
+/** F(h) = pOpen(h), hMaxHours에서 clamp. pSuccess = F(hMaxHours). */
+function pOpenAt(points, h, hMaxHours) {
+  return interpLinear(points, Math.min(h, hMaxHours));
+}
+
+/**
+ * 성공(= hMaxHours 안에 열림) 조건부 기대 대기시간.
+ * points 구간을 선형으로 보고, 각 구간을 밀도 f=(p1-p0)/(h1-h0)로 취급해
+ * ∫ h*f dh 를 구간별로 적분(닫힌형: f*(h1^2-h0^2)/2), hMaxHours에서 자른다.
+ */
+function expectedWaitGivenSuccess(points, hMaxHours, pSuccess) {
+  if (pSuccess <= 0) return null; // 성공 분기 확률이 0에 가까워 기대 대기시간은 의미 없음
+  var numerator = 0;
+  for (var i = 0; i < points.length - 1; i++) {
+    var a = points[i], b = points[i + 1];
+    if (a.h >= hMaxHours) break;
+    var h1 = Math.min(b.h, hMaxHours);
+    if (h1 <= a.h) continue;
+    var f = (b.p - a.p) / (b.h - a.h);
+    numerator += f * (h1 * h1 - a.h * a.h) / 2;
+  }
+  return numerator / pSuccess;
+}
+
+/** 입력에서 현재 풍속/H_max 기준 pSuccess, EWait, droneImmediate 여부를 계산한다. */
+function waitModel(inputs) {
+  var windThreshold = inputs.config.windThreshold;
+  if (inputs.currentWindSpeed <= windThreshold) {
+    return { droneImmediate: true, pSuccess: 1, eWait: 0,
+             note: "단순화: 돌풍·30분 지속 조건을 무시하고 기준(" + windThreshold + "m/s) 이하면 즉시 출발 가능으로 가정" };
+  }
+  var row = findPhRow(inputs.phTable, inputs.currentWindSpeed);
+  var points = pOpenPoints(row);
+  var pSuccess = pOpenAt(points, inputs.hMaxHours, inputs.hMaxHours);
+  var eWait = expectedWaitGivenSuccess(points, inputs.hMaxHours, pSuccess);
+  return { droneImmediate: false, pSuccess: pSuccess, eWait: eWait, phRow: row };
+}
+
+/** 계획1: 드론 우선(즉시 또는 대기 후). */
+function planDroneFirst(inputs, wm) {
+  var eWait = wm.eWait || 0;
+  var pSuccess = wm.pSuccess;
+  var pFix = inputs.pFix;
+  var boatConnect = inputs.config.boatConnectFraction;
+  var branches = [
+    { prob: pSuccess * pFix, recover: eWait + inputs.droneTimeHours, resolve: eWait + inputs.droneTimeHours },
+    { prob: pSuccess * (1 - pFix),
+      recover: eWait + inputs.droneTimeHours + inputs.boatTimeHours,
+      resolve: eWait + inputs.droneTimeHours + inputs.boatTimeHours * boatConnect },
+    { prob: 1 - pSuccess,
+      recover: inputs.hMaxHours + inputs.boatTimeHours,
+      resolve: inputs.hMaxHours + inputs.boatTimeHours * boatConnect },
+  ];
+  return summarizePlan("drone_first", "드론 우선(즉시 또는 대기 후)", branches,
+    branches[0].prob, 1 + inputs.config.boatCostRatio);
+}
+
+/** 계획2: 보트 정비팀(단독). 날씨 무관(단순화)로 결정적 시간. */
+function planBoatTeam(inputs) {
+  var recover = inputs.boatTimeHours;
+  var resolve = inputs.boatTimeHours * inputs.config.boatConnectFraction;
+  return summarizePlan("boat_team", "보트 정비팀", [{ prob: 1, recover: recover, resolve: resolve }],
+    0, inputs.config.boatCostRatio, /*flatCost*/ inputs.config.boatCostRatio);
+}
+
+/** 계획3: 예인(단독). */
+function planTug(inputs) {
+  var prep = inputs.tugTimeHours * inputs.config.tugPrepFraction;
+  var postPrep = inputs.tugTimeHours * (1 - inputs.config.tugPrepFraction);
+  var recover = inputs.tugTimeHours;
+  var resolve = prep + postPrep * inputs.config.tugConnectFraction;
+  return summarizePlan("tug", "예인", [{ prob: 1, recover: recover, resolve: resolve }],
+    0, inputs.tugToDroneCostRatio, /*flatCost*/ inputs.tugToDroneCostRatio);
+}
+
+/**
+ * 계획4: 드론 + 예인 병행. 예인 "준비"만 드론 시도와 동시 진행하고(겹치는 시간 비합산),
+ * 드론이 실패로 확정된 시점(T_fail) 이후에만 예인의 나머지(이동+접현+작업)를 순차로 더한다.
+ * recover/resolve 모두 max(T_fail, 준비시간) + 나머지시간(×접현비율) 규칙을 쓴다.
+ */
+function planDroneTug(inputs, wm) {
+  var eWait = wm.eWait || 0;
+  var pSuccess = wm.pSuccess;
+  var pFix = inputs.pFix;
+  var tugPrep = inputs.tugTimeHours * inputs.config.tugPrepFraction;
+  var tugPost = inputs.tugTimeHours * (1 - inputs.config.tugPrepFraction);
+  var tugConnect = inputs.config.tugConnectFraction;
+
+  function failureBranch(tFail) {
+    var overlapBase = Math.max(tFail, tugPrep); // 겹치는 시간 비합산(D4)
+    return { recover: overlapBase + tugPost, resolve: overlapBase + tugPost * tugConnect };
+  }
+  var tFailB = eWait + inputs.droneTimeHours;
+  var tFailC = inputs.hMaxHours + inputs.droneTimeHours;
+  var fb = failureBranch(tFailB), fc = failureBranch(tFailC);
+
+  var branches = [
+    { prob: pSuccess * pFix, recover: eWait + inputs.droneTimeHours, resolve: eWait + inputs.droneTimeHours },
+    { prob: pSuccess * (1 - pFix), recover: fb.recover, resolve: fb.resolve },
+    { prob: 1 - pSuccess, recover: fc.recover, resolve: fc.resolve },
+  ];
+  return summarizePlan("drone_tug", "드론 + 예인 병행", branches,
+    branches[0].prob, 1 + inputs.tugToDroneCostRatio);
+}
+
+/**
+ * 분기들의 기대값을 합쳐 계획 결과를 만든다.
+ * flatCost가 주어지면(보트/예인 단독) costIndex는 그 값 그대로, 아니면
+ * costIndex = P(성공)*1 + P(실패)*failureMultiplier 로 계산한다.
+ */
+function summarizePlan(id, label, branches, pSuccessOnly, failureMultiplier, flatCost) {
+  var recover = 0, resolve = 0, probSum = 0;
+  for (var i = 0; i < branches.length; i++) {
+    recover += branches[i].prob * branches[i].recover;
+    resolve += branches[i].prob * branches[i].resolve;
+    probSum += branches[i].prob;
+  }
+  var costIndex = flatCost !== undefined ? flatCost
+    : pSuccessOnly * 1 + (1 - pSuccessOnly) * failureMultiplier;
+  return { id: id, label: label, excluded: false, reason: null,
+           selfRecoveryHours: recover, trafficResolveHours: resolve, costIndex: costIndex,
+           probCheckSum: probSum };
+}
+
+/** 제외 규칙 적용. emergency면 전체 비교 중단을 알리는 특수 결과를 돌려준다. */
+function applyExclusions(inputs, plans) {
+  var weightExceeded = inputs.partWeightKg > inputs.config.droneMaxPayloadKg;
+  var zoneBlocked = !inputs.droneApprovalZoneOk;
+  var tugUnknown = !inputs.tugAvailabilityKnown;
+  plans.forEach(function (p) {
+    var reasons = [];
+    if ((p.id === "drone_first" || p.id === "drone_tug") && weightExceeded) reasons.push("부품 무게 초과");
+    if ((p.id === "drone_first" || p.id === "drone_tug") && zoneBlocked) reasons.push("드론 승인구역 밖/접근 제한");
+    if ((p.id === "tug" || p.id === "drone_tug") && tugUnknown) reasons.push("예인 가용성 미확인");
+    if (reasons.length) { p.excluded = true; p.reason = reasons.join("; "); }
+  });
+  return plans;
+}
+
+/** D3: 통항영향해소시간 최소 -> 5% 이내 동률이면 비용지수 최소로 재선택. */
+function recommend(plans) {
+  var active = plans.filter(function (p) { return !p.excluded; });
+  if (active.length === 0) return null;
+  var minResolve = Math.min.apply(null, active.map(function (p) { return p.trafficResolveHours; }));
+  var tied = active.filter(function (p) { return p.trafficResolveHours <= minResolve * 1.05; });
+  tied.sort(function (a, b) { return a.costIndex - b.costIndex; });
+  return tied[0];
+}
+
+/** 추천 근거 3~4줄. */
+function buildReasonLines(plans, winner, uncertain) {
+  if (!winner) return ["비상 대응 상태라 계획 비교를 중단했습니다."];
+  var lines = [];
+  lines.push("추천: " + winner.label + " (통항영향해소 " + winner.trafficResolveHours.toFixed(2)
+    + "h 최소" + (plans.some(function (p) { return !p.excluded && p.id !== winner.id && p.trafficResolveHours <= winner.trafficResolveHours * 1.05; })
+      ? ", 동률권 중 비용지수(" + winner.costIndex.toFixed(2) + ") 최소" : "") + ")");
+  lines.push("자체복구 " + winner.selfRecoveryHours.toFixed(2) + "h, 통항영향해소 "
+    + winner.trafficResolveHours.toFixed(2) + "h, 의사결정비용(상대지수) " + winner.costIndex.toFixed(2) + "(드론 출동=1 기준)");
+  var excluded = plans.filter(function (p) { return p.excluded; });
+  if (excluded.length) {
+    lines.push("제외: " + excluded.map(function (p) { return p.label + "(" + p.reason + ")"; }).join(", "));
+  }
+  if (uncertain) {
+    lines.push("결정 불확실성 높음 — p_fix·비용비율·현재풍속 중 하나만 바뀌어도 추천이 달라집니다. "
+      + "기준(10 m/s) 근처는 원래 판단이 어려운 구간이라는 뜻이니 추가 진단이 필요합니다.");
+  }
+  return lines;
+}
+
+function buildAllPlans(inputs, wm) {
+  return applyExclusions(inputs, [
+    planDroneFirst(inputs, wm),
+    planBoatTeam(inputs),
+    planTug(inputs),
+    planDroneTug(inputs, wm),
+  ]);
+}
+
+/** 민감도: pFix/비용비율/현재풍속을 하나씩(±) 바꿔 추천이 바뀌는지 본다(교차조합 없음). */
+function sensitivityUncertain(inputs, baselineWinnerId) {
+  var s = inputs.config.sensitivity;
+  var variants = [];
+  [inputs.pFix - s.pFixDelta, inputs.pFix + s.pFixDelta].forEach(function (v) {
+    variants.push(Object.assign({}, inputs, { pFix: Math.min(1, Math.max(0, v)) }));
+  });
+  [inputs.tugToDroneCostRatio * (1 - s.costRatioPct), inputs.tugToDroneCostRatio * (1 + s.costRatioPct)]
+    .forEach(function (v) { variants.push(Object.assign({}, inputs, { tugToDroneCostRatio: Math.max(0, v) })); });
+  [inputs.currentWindSpeed - s.windDelta, inputs.currentWindSpeed + s.windDelta].forEach(function (v) {
+    variants.push(Object.assign({}, inputs, { currentWindSpeed: Math.max(0, v) }));
+  });
+  return variants.some(function (vi) {
+    if (vi.emergency) return false;
+    var wm2 = waitModel(vi);
+    var plans2 = buildAllPlans(vi, wm2);
+    var w2 = recommend(plans2);
+    return !w2 || w2.id !== baselineWinnerId;
+  });
+}
+
+/** 메인 엔트리. */
+function evaluate(inputs) {
+  if (inputs.emergency) {
+    return { emergency: true, plans: [], winner: null, uncertain: false,
+             reasonLines: buildReasonLines([], null, false) };
+  }
+  var wm = waitModel(inputs);
+  var plans = buildAllPlans(inputs, wm);
+  var winner = recommend(plans);
+  var uncertain = winner ? sensitivityUncertain(inputs, winner.id) : false;
+  return { emergency: false, plans: plans, winner: winner, uncertain: uncertain,
+           reasonLines: buildReasonLines(plans, winner, uncertain), waitModel: wm };
+}
+
+var EXPORTS = {
+  HOURS: HOURS, findPhRow: findPhRow, pOpenPoints: pOpenPoints, interpLinear: interpLinear,
+  pOpenAt: pOpenAt, expectedWaitGivenSuccess: expectedWaitGivenSuccess, waitModel: waitModel,
+  planDroneFirst: planDroneFirst, planBoatTeam: planBoatTeam, planTug: planTug, planDroneTug: planDroneTug,
+  buildAllPlans: buildAllPlans, recommend: recommend, sensitivityUncertain: sensitivityUncertain,
+  evaluate: evaluate,
+};
+
+if (typeof module !== "undefined" && module.exports) {
+  module.exports = EXPORTS;
+} else {
+  this.SeaWindEngine = EXPORTS;
+}
+</script>
+<script id="config-source">/*
+ * SeaWind Pilot - 부산항 고장 선박 지원 의사결정 MVP 가정값.
+ * 전부 "가정값"이며 출처는 "팀 확정 대기"다. 팀 값이 오면 이 객체만 교체하면 된다.
+ * 표기는 전부 p_h로 통일한다(화면·문서에서 p_lgb 등 내부 산출명 노출하지 않음).
+ */
+var SEAWIND_CONFIG = {
+  // 드론이 실을 수 있는 부품 무게 한도(kg). 가정값, 출처: 팀 확정 대기.
+  droneMaxPayloadKg: 5,
+
+  // 보트 정비팀 비용지수(드론 출동=1 기준 상대값). 가정값, 출처: 팀 확정 대기.
+  boatCostRatio: 1.5,
+
+  // 예인 준비 단계가 예인 총시간 중 차지하는 비율(병행 계획에서 드론과 겹치는 부분).
+  // 가정값, 출처: 팀 확정 대기.
+  tugPrepFraction: 0.3,
+
+  // 예인 "준비 이후" 시간 중 이동+접현/연결까지가 차지하는 비율(나머지는 작업).
+  // 가정값, 출처: 팀 확정 대기.
+  tugConnectFraction: 0.5,
+
+  // 보트 정비팀 총시간 중 접현까지가 차지하는 비율(나머지는 정비 작업).
+  // 가정값, 출처: 팀 확정 대기.
+  boatConnectFraction: 0.5,
+
+  // p_h 조회표(data/ph_table_thr10.json) 기준 풍속. 엔진 기본값은 10 m/s 고정.
+  windThreshold: 10,
+
+  // 민감도 검사에서 각 변수를 한 번씩(±)만 바꿔보는 폭.
+  sensitivity: { pFixDelta: 0.1, costRatioPct: 0.5, windDelta: 2 },
+};
+
+if (typeof module !== "undefined" && module.exports) {
+  module.exports = SEAWIND_CONFIG;
+}
+</script>
+<script id="phtable-source">var PH_TABLE_THR10 = {
+ "thr": 10,
+ "source": "out10_v2/test_predictions.csv",
+ "generated_at": "2026-11-09T16:27:56.128990+00:00",
+ "min_n": 20,
+ "bin_width": 2.0,
+ "hours": [
+  1,
+  2,
+  3,
+  4,
+  6
+ ],
+ "rows": [
+  {
+   "ws_lo": 10.0,
+   "ws_hi": 12.0,
+   "merged_from": "10-12",
+   "H": {
+    "1": {
+     "n": 3442,
+     "p_mean_raw": 0.1836,
+     "p_mean_mono": 0.1836,
+     "adjusted": false,
+     "open_rate": 0.17,
+     "low_confidence": false
+    },
+    "2": {
+     "n": 3156,
+     "p_mean_raw": 0.3662,
+     "p_mean_mono": 0.3662,
+     "adjusted": false,
+     "open_rate": 0.3828,
+     "low_confidence": false
+    },
+    "3": {
+     "n": 2949,
+     "p_mean_raw": 0.5012,
+     "p_mean_mono": 0.5012,
+     "adjusted": false,
+     "open_rate": 0.5144,
+     "low_confidence": false
+    },
+    "4": {
+     "n": 2823,
+     "p_mean_raw": 0.6048,
+     "p_mean_mono": 0.6048,
+     "adjusted": false,
+     "open_rate": 0.6125,
+     "low_confidence": false
+    },
+    "6": {
+     "n": 2656,
+     "p_mean_raw": 0.7466,
+     "p_mean_mono": 0.7466,
+     "adjusted": false,
+     "open_rate": 0.7353,
+     "low_confidence": false
+    }
+   }
+  },
+  {
+   "ws_lo": 12.0,
+   "ws_hi": 14.0,
+   "merged_from": "12-14",
+   "H": {
+    "1": {
+     "n": 1548,
+     "p_mean_raw": 0.0705,
+     "p_mean_mono": 0.0705,
+     "adjusted": false,
+     "open_rate": 0.0349,
+     "low_confidence": false
+    },
+    "2": {
+     "n": 1385,
+     "p_mean_raw": 0.1582,
+     "p_mean_mono": 0.1582,
+     "adjusted": false,
+     "open_rate": 0.1661,
+     "low_confidence": false
+    },
+    "3": {
+     "n": 1289,
+     "p_mean_raw": 0.273,
+     "p_mean_mono": 0.273,
+     "adjusted": false,
+     "open_rate": 0.308,
+     "low_confidence": false
+    },
+    "4": {
+     "n": 1214,
+     "p_mean_raw": 0.407,
+     "p_mean_mono": 0.407,
+     "adjusted": false,
+     "open_rate": 0.3979,
+     "low_confidence": false
+    },
+    "6": {
+     "n": 1095,
+     "p_mean_raw": 0.5835,
+     "p_mean_mono": 0.5835,
+     "adjusted": false,
+     "open_rate": 0.5772,
+     "low_confidence": false
+    }
+   }
+  },
+  {
+   "ws_lo": 14.0,
+   "ws_hi": 16.0,
+   "merged_from": "14-16",
+   "H": {
+    "1": {
+     "n": 673,
+     "p_mean_raw": 0.0474,
+     "p_mean_mono": 0.0474,
+     "adjusted": false,
+     "open_rate": 0.0104,
+     "low_confidence": false
+    },
+    "2": {
+     "n": 584,
+     "p_mean_raw": 0.1169,
+     "p_mean_mono": 0.1169,
+     "adjusted": false,
+     "open_rate": 0.0548,
+     "low_confidence": false
+    },
+    "3": {
+     "n": 532,
+     "p_mean_raw": 0.2054,
+     "p_mean_mono": 0.2054,
+     "adjusted": false,
+     "open_rate": 0.1654,
+     "low_confidence": false
+    },
+    "4": {
+     "n": 489,
+     "p_mean_raw": 0.3282,
+     "p_mean_mono": 0.3282,
+     "adjusted": false,
+     "open_rate": 0.3067,
+     "low_confidence": false
+    },
+    "6": {
+     "n": 440,
+     "p_mean_raw": 0.4923,
+     "p_mean_mono": 0.4923,
+     "adjusted": false,
+     "open_rate": 0.4818,
+     "low_confidence": false
+    }
+   }
+  },
+  {
+   "ws_lo": 16.0,
+   "ws_hi": 18.0,
+   "merged_from": "16-18",
+   "H": {
+    "1": {
+     "n": 216,
+     "p_mean_raw": 0.025,
+     "p_mean_mono": 0.025,
+     "adjusted": false,
+     "open_rate": 0.0093,
+     "low_confidence": false
+    },
+    "2": {
+     "n": 198,
+     "p_mean_raw": 0.0938,
+     "p_mean_mono": 0.0938,
+     "adjusted": false,
+     "open_rate": 0.0303,
+     "low_confidence": false
+    },
+    "3": {
+     "n": 191,
+     "p_mean_raw": 0.1404,
+     "p_mean_mono": 0.1404,
+     "adjusted": false,
+     "open_rate": 0.0628,
+     "low_confidence": false
+    },
+    "4": {
+     "n": 189,
+     "p_mean_raw": 0.2132,
+     "p_mean_mono": 0.2132,
+     "adjusted": false,
+     "open_rate": 0.1587,
+     "low_confidence": false
+    },
+    "6": {
+     "n": 174,
+     "p_mean_raw": 0.3434,
+     "p_mean_mono": 0.3434,
+     "adjusted": false,
+     "open_rate": 0.3793,
+     "low_confidence": false
+    }
+   }
+  },
+  {
+   "ws_lo": 18.0,
+   "ws_hi": 24.0,
+   "merged_from": "18-20,20-22,22-24",
+   "H": {
+    "1": {
+     "n": 87,
+     "p_mean_raw": 0.0137,
+     "p_mean_mono": 0.0137,
+     "adjusted": false,
+     "open_rate": 0.0115,
+     "low_confidence": false
+    },
+    "2": {
+     "n": 86,
+     "p_mean_raw": 0.0921,
+     "p_mean_mono": 0.0921,
+     "adjusted": false,
+     "open_rate": 0.0116,
+     "low_confidence": false
+    },
+    "3": {
+     "n": 86,
+     "p_mean_raw": 0.1181,
+     "p_mean_mono": 0.1181,
+     "adjusted": false,
+     "open_rate": 0.0698,
+     "low_confidence": false
+    },
+    "4": {
+     "n": 86,
+     "p_mean_raw": 0.1608,
+     "p_mean_mono": 0.1608,
+     "adjusted": false,
+     "open_rate": 0.0814,
+     "low_confidence": false
+    },
+    "6": {
+     "n": 83,
+     "p_mean_raw": 0.2501,
+     "p_mean_mono": 0.2501,
+     "adjusted": false,
+     "open_rate": 0.1566,
+     "low_confidence": false
+    }
+   }
+  }
+ ]
+};</script>
+<script>
+(function () {
+  "use strict";
+  var E = window.SeaWindEngine;
+  var CONFIG = window.SEAWIND_CONFIG || SEAWIND_CONFIG;
+
+  var FIELDS = [
+    { key: "partWeightKg", label: "부품 무게 (kg)", type: "range", min: 0, max: 15, step: 0.5, default: 2 },
+    { key: "pFix", label: "p_fix (드론 인계 후 교체 성공확률)", type: "range", min: 0, max: 1, step: 0.05, default: 0.8 },
+    { key: "currentWindSpeed", label: "현재 풍속 (m/s)", type: "range", min: 0, max: 25, step: 0.5, default: 11 },
+    { key: "hMaxHours", label: "H_max (대기 허용 상한, h)", type: "range", min: 0, max: 6, step: 0.5, default: 6 },
+    { key: "droneTimeHours", label: "드론 시간(이동+인계+교체+점검, h)", type: "range", min: 0, max: 10, step: 0.25, default: 1 },
+    { key: "boatTimeHours", label: "보트 정비팀 시간(준비+이동+접현+작업, h)", type: "range", min: 0, max: 15, step: 0.25, default: 4 },
+    { key: "tugTimeHours", label: "예인 시간(준비+이동+접현+작업, h)", type: "range", min: 0, max: 20, step: 0.25, default: 10 },
+    { key: "tugToDroneCostRatio", label: "예인/드론 비용비율", type: "range", min: 0, max: 10, step: 0.25, default: 3 },
+    { key: "trafficImpactRange", label: "통항 영향 범위(표시용, 랭킹 미사용)", type: "range", min: 0, max: 5, step: 0.5, default: 1 },
+  ];
+  var TOGGLES = [
+    { key: "onboardRepairPossible", label: "선내 정비 가능", default: false },
+    { key: "droneApprovalZoneOk", label: "드론 승인구역 내/접근 가능", default: true },
+    { key: "tugAvailabilityKnown", label: "예인 가용성 확인됨", default: true },
+    { key: "emergency", label: "비상 상태", default: false },
+  ];
+  var PRESET_A = { partWeightKg: 2, pFix: 0.95, currentWindSpeed: 9, hMaxHours: 6, droneTimeHours: 0.5,
+    boatTimeHours: 5, tugTimeHours: 10, tugToDroneCostRatio: 4, trafficImpactRange: 1,
+    onboardRepairPossible: false, droneApprovalZoneOk: true, tugAvailabilityKnown: true, emergency: false };
+  var PRESET_B = { partWeightKg: 2, pFix: 0.2, currentWindSpeed: 13, hMaxHours: 1, droneTimeHours: 2,
+    boatTimeHours: 1.5, tugTimeHours: 10, tugToDroneCostRatio: 6, trafficImpactRange: 1,
+    onboardRepairPossible: false, droneApprovalZoneOk: true, tugAvailabilityKnown: true, emergency: false };
+
+  var PLAN_COLOR = { drone_first: "#2f6fd6", boat_team: "#9aa5b1", tug: "#d6772f", drone_tug: "#2fa65a" };
+  var PLAN_LABEL = { drone_first: "드론 우선", boat_team: "보트 정비팀", tug: "예인", drone_tug: "드론+예인 병행" };
+
+  var state = {};
+  FIELDS.forEach(function (f) { state[f.key] = f.default; });
+  TOGGLES.forEach(function (t) { state[t.key] = t.default; });
+
+  function buildInputs() {
+    return Object.assign({}, state, { phTable: PH_TABLE_THR10, config: CONFIG });
+  }
+
+  // ---------- 입력 UI 렌더 ----------
+  var inputGrid = document.getElementById("inputGrid");
+  FIELDS.forEach(function (f) {
+    var div = document.createElement("div");
+    div.className = "field";
+    div.innerHTML = '<label>' + f.label + '</label><div class="row">' +
+      '<input type="range" min="' + f.min + '" max="' + f.max + '" step="' + f.step + '" value="' + f.default + '" id="in_' + f.key + '">' +
+      '<output id="out_' + f.key + '"></output></div>';
+    inputGrid.appendChild(div);
+    var input = div.querySelector("input");
+    var out = div.querySelector("output");
+    function sync() { out.textContent = Number(input.value).toFixed(2); state[f.key] = Number(input.value); render(); }
+    input.addEventListener("input", sync);
+    sync();
+  });
+
+  var toggleGrid = document.getElementById("toggleGrid");
+  TOGGLES.forEach(function (t) {
+    var label = document.createElement("label");
+    label.innerHTML = '<input type="checkbox" id="chk_' + t.key + '"' + (t.default ? " checked" : "") + '> ' + t.label;
+    toggleGrid.appendChild(label);
+    var chk = label.querySelector("input");
+    chk.addEventListener("change", function () { state[t.key] = chk.checked; render(); });
+  });
+
+  function applyPreset(preset) {
+    Object.keys(preset).forEach(function (k) {
+      state[k] = preset[k];
+      var rangeEl = document.getElementById("in_" + k);
+      if (rangeEl) { rangeEl.value = preset[k]; document.getElementById("out_" + k).textContent = Number(preset[k]).toFixed(2); }
+      var chkEl = document.getElementById("chk_" + k);
+      if (chkEl) chkEl.checked = preset[k];
+    });
+    render();
+  }
+  document.getElementById("presetA").addEventListener("click", function () { applyPreset(PRESET_A); });
+  document.getElementById("presetB").addEventListener("click", function () { applyPreset(PRESET_B); });
+  document.getElementById("presetCheckBtn").addEventListener("click", function () {
+    var resA = E.evaluate(Object.assign({}, PRESET_A, { phTable: PH_TABLE_THR10, config: CONFIG }));
+    var resB = E.evaluate(Object.assign({}, PRESET_B, { phTable: PH_TABLE_THR10, config: CONFIG }));
+    var pass = resA.winner && resB.winner && resA.winner.id !== resB.winner.id;
+    document.getElementById("presetCheck").innerHTML =
+      '<span class="badge ' + (pass ? "ok" : "uncertain") + '">' +
+      (pass ? "통과: A=" + PLAN_LABEL[resA.winner.id] + " / B=" + PLAN_LABEL[resB.winner.id]
+            : "실패: A와 B의 추천이 같거나 계산되지 않음") + '</span>';
+  });
+
+  // ---------- 계획 비교표 ----------
+  function renderPlanTable(result) {
+    var table = document.getElementById("planTable");
+    var winnerId = result.winner ? result.winner.id : null;
+    var rows = ["<tr><th>계획</th><th>제외/이유</th><th>자체복구(h)</th><th>통항영향해소(h)</th><th>의사결정비용(지수)</th></tr>"];
+    if (result.emergency) {
+      table.innerHTML = rows[0] + '<tr><td colspan="5">비상 상태 - 비교 중단, 비상 대응 절차를 따르세요.</td></tr>';
+      return;
+    }
+    result.plans.forEach(function (p) {
+      var cls = p.excluded ? "excluded" : (p.id === winnerId ? "winner" : "");
+      rows.push('<tr class="' + cls + '"><td>' + p.label + '</td><td>' + (p.excluded ? p.reason : "-") + '</td><td>' +
+        (p.excluded ? "-" : p.selfRecoveryHours.toFixed(2)) + '</td><td>' +
+        (p.excluded ? "-" : p.trafficResolveHours.toFixed(2)) + '</td><td>' +
+        (p.excluded ? "-" : p.costIndex.toFixed(2)) + '</td></tr>');
+    });
+    table.innerHTML = rows.join("");
+  }
+
+  function renderRecommendation(result) {
+    var title = document.getElementById("winnerTitle");
+    var ul = document.getElementById("reasonLines");
+    if (result.emergency) {
+      title.textContent = "비상 대응";
+      ul.innerHTML = "<li>비상 상태라 계획 비교를 중단했습니다.</li>";
+      return;
+    }
+    title.textContent = result.winner ? PLAN_LABEL[result.winner.id] : "추천 불가(모든 계획 제외)";
+    ul.innerHTML = result.reasonLines.map(function (l) { return "<li>" + l + "</li>"; }).join("");
+  }
+
+  function render() {
+    var inputs = buildInputs();
+    var result = inputs.emergency ? { emergency: true, plans: [], winner: null, uncertain: false,
+      reasonLines: ["비상 상태라 계획 비교를 중단했습니다."] } : E.evaluate(inputs);
+    renderPlanTable(result);
+    renderRecommendation(result);
+  }
+
+  render();
+})();
+</script>
+</body>
+</html>
