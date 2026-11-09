@@ -72,9 +72,12 @@ function expectedWaitGivenSuccess(points, hMaxHours, pSuccess) {
 }
 
 /**
- * 드론 "실패"(= 그 대기 한도 안에 못 열림) 분기의 기대 통항영향해소시간을 계산한다.
- * findOptimalWaitCap()이 후보별로 비교할 때, planDroneFirst()가 실제 계획을 만들 때
- * 둘 다 이 식을 쓴다(식이 둘로 갈라지지 않게).
+ * 드론 "실패"(= 그 대기 한도 안에 못 열림) 분기의 기대 통항영향해소시간을 계산한다(드론 우선
+ * 계획 전용 — 실패하면 보트로 전환). findOptimalWaitCap()이 드론 우선의 후보별 비교에 쓰는
+ * 식과 planDroneFirst()가 실제 계획을 만들 때 쓰는 식이 둘로 갈라지지 않도록 공유한다.
+ * 드론+예인 병행은 실패해도 보트가 아니라 "이미 병행 중인 예인"으로 가므로 이 식을 쓰면 안
+ * 된다 — droneTugResolve()를 대신 쓴다(각 계획은 자기 자신의 통항영향해소를 최소화하는 대기
+ * 한도를 따로 고른다. 드론 우선과 병행이 "같은 대기 한도"를 공유해야 한다는 근거는 없다).
  */
 function droneFirstResolve(inputs, pSuccess, eWait, capHours, pFix) {
   var droneRecoverSuccess = (eWait || 0) + inputs.droneTimeHours;
@@ -83,13 +86,38 @@ function droneFirstResolve(inputs, pSuccess, eWait, capHours, pFix) {
     + (1 - pSuccess) * (capHours + inputs.boatTimeHours);
 }
 
+/** 예인 단독의 "통항영향해소"(준비+이동+접현까지). planTug()/droneTugResolve()가 공유한다. */
+function tugResolveHours(inputs) {
+  var tugPrep = inputs.tugTimeHours * inputs.config.tugPrepFraction;
+  var tugPost = inputs.tugTimeHours * (1 - inputs.config.tugPrepFraction);
+  return tugPrep + tugPost * inputs.config.tugConnectFraction;
+}
+
+/**
+ * 드론+예인 병행 계획 자신의 기대 통항영향해소시간(대기 한도 capHours의 함수). 예인은 드론의
+ * 성공/실패와 무관하게 처음부터 병행 중이므로, 드론이 실패해도 "보트시간"이 아니라 이미 진행
+ * 중인 예인의 접현완료(tugResolveHours)로 간다 — droneFirstResolve()와 분기 구조가 다르다.
+ * findOptimalWaitCap()이 병행 전용 후보 비교에 쓰는 식과 planDroneTug()가 실제 계획을 만들 때
+ * 쓰는 식이 같아야 하므로 여기서 공유한다.
+ */
+function droneTugResolve(inputs, pSuccess, eWait, capHours, pFix) {
+  var droneRecoverSuccess = (eWait || 0) + inputs.droneTimeHours;
+  var tugResolve = tugResolveHours(inputs);
+  return pSuccess * pFix * Math.min(droneRecoverSuccess, tugResolve)
+    + (pSuccess * (1 - pFix) + (1 - pSuccess)) * tugResolve;
+}
+
 /**
  * 대기 한도 최적화: config.waitCapCandidates(사전 고정, 0h 제외 — 0h는 "바로 보트"와 같아
- * 후보에 안 넣는다) 중 "허용 최대 대기"(inputs.hMaxHours) 이하인 것만 보고, 드론 우선 계획의
- * 기대 통항영향해소가 최소인 한도를 고른다(동률이면 짧은 쪽). 0.5h는 p_h 조회표의 실제 격자점
- * (H=1,2,3,4,6)이 아니라 (0,0)과 H=1 사이의 선형보간 추정값이다(그 구간만, 격자점은 보간 없음).
+ * 후보에 안 넣는다) 중 "허용 최대 대기"(inputs.hMaxHours) 이하인 것만 보고, resolveFn이 계산한
+ * 기대 통항영향해소가 최소인 한도를 고른다(동률이면 짧은 쪽). resolveFn은 계획마다 다르다
+ * (드론 우선=droneFirstResolve, 드론+예인 병행=droneTugResolve) — 한 계획 기준으로 고른 한도를
+ * 다른 계획이 그대로 재사용하면 안 된다(각자 자기 자신의 통항영향해소를 최소화해야 한다).
+ * 0.5h는 p_h 조회표의 실제 격자점(H=1,2,3,4,6)이 아니라 (0,0)과 H=1 사이의 선형보간
+ * 추정값이다(그 구간만, 격자점은 보간 없음).
  */
-function findOptimalWaitCap(inputs) {
+function findOptimalWaitCap(inputs, resolveFn) {
+  resolveFn = resolveFn || droneFirstResolve;
   var row = findPhRow(inputs.phTable, inputs.currentWindSpeed);
   var points = pOpenPoints(row);
   var candidates = inputs.config.waitCapCandidates.filter(function (h) {
@@ -104,7 +132,7 @@ function findOptimalWaitCap(inputs) {
   candidates.forEach(function (h) {
     var pSuccess = pOpenAt(points, h, h);
     var eWait = expectedWaitGivenSuccess(points, h, pSuccess);
-    var resolve = droneFirstResolve(inputs, pSuccess, eWait, h, inputs.pFix);
+    var resolve = resolveFn(inputs, pSuccess, eWait, h, inputs.pFix);
     if (!best || resolve < best.resolve - 1e-9
         || (Math.abs(resolve - best.resolve) < 1e-9 && h < best.capHours)) {
       best = { capHours: h, pSuccess: pSuccess, eWait: eWait, resolve: resolve };
@@ -142,14 +170,18 @@ function requiredPSuccessForDroneWin(inputs, capHours) {
   return hi;
 }
 
-/** 입력에서 현재 풍속/허용 최대 대기 기준 pSuccess, EWait, 최적 대기한도를 계산한다. */
-function waitModel(inputs) {
+/**
+ * 입력에서 현재 풍속/허용 최대 대기 기준 pSuccess, EWait, 최적 대기한도를 계산한다. resolveFn을
+ * 받아 그 계획 자신의 기대 통항영향해소를 최소화하는 한도를 고른다(기본값 droneFirstResolve) —
+ * 드론 우선과 드론+예인 병행은 각자 다른 resolveFn으로 따로 호출해야 한다(evaluate() 참고).
+ */
+function waitModel(inputs, resolveFn) {
   var windThreshold = inputs.config.windThreshold;
   if (inputs.currentWindSpeed <= windThreshold) {
     return { droneImmediate: true, pSuccess: 1, eWait: 0, optimalCapHours: 0, interpolated: false,
              note: "단순화: 돌풍·30분 지속 조건을 무시하고 기준(" + windThreshold + "m/s) 이하면 즉시 출발 가능으로 가정" };
   }
-  var opt = findOptimalWaitCap(inputs);
+  var opt = findOptimalWaitCap(inputs, resolveFn);
   return { droneImmediate: false, pSuccess: opt.pSuccess, eWait: opt.eWait,
            optimalCapHours: opt.capHours, interpolated: opt.interpolated, phRow: opt.row, note: opt.note };
 }
@@ -193,10 +225,8 @@ function planBoatTeam(inputs) {
  * 수단이다: 통항영향해소=준비+이동+접현(연결)까지, 자체복구(=입항완료)=전체(준비+이동+접현+작업).
  */
 function planTug(inputs) {
-  var prep = inputs.tugTimeHours * inputs.config.tugPrepFraction;
-  var postPrep = inputs.tugTimeHours * (1 - inputs.config.tugPrepFraction);
   var recover = inputs.tugTimeHours;
-  var resolve = prep + postPrep * inputs.config.tugConnectFraction;
+  var resolve = tugResolveHours(inputs);
   return summarizePlan("tug", "예인", [{ prob: 1, recover: recover, resolve: resolve }],
     0, inputs.tugToDroneCostRatio, /*flatCost*/ inputs.tugToDroneCostRatio);
 }
@@ -210,14 +240,16 @@ function planTug(inputs) {
  *  - 드론 실패("예인 대기": 보트를 추가로 투입하지 않고, 처음부터 병행 중이던 예인이 그대로
  *    완료될 때까지 기다린다): 통항영향해소=예인 이동완료 시각, 자체복구(=입항완료)=예인 전체
  *    완료 시각. 둘 다 드론이 실패하기까지 걸린 시간(T_fail)과 무관하다(이미 병행 중이었으므로).
+ *
+ * wm은 이 계획 자신의 대기한도 최적화 결과여야 한다(waitModel(inputs, droneTugResolve)) — 드론
+ * 우선용 wm(waitModel(inputs, droneFirstResolve))을 재사용하면 안 된다. 두 계획은 실패 분기의
+ * 귀결이 다르므로(보트로 전환 vs 이미 병행 중인 예인 완료) 최적 대기한도도 서로 다를 수 있다.
  */
 function planDroneTug(inputs, wm) {
   var eWait = wm.eWait || 0;
   var pSuccess = wm.pSuccess;
   var pFix = inputs.pFix;
-  var tugPrep = inputs.tugTimeHours * inputs.config.tugPrepFraction;
-  var tugPost = inputs.tugTimeHours * (1 - inputs.config.tugPrepFraction);
-  var tugResolve = tugPrep + tugPost * inputs.config.tugConnectFraction; // 예인 이동완료(접현)
+  var tugResolve = tugResolveHours(inputs); // 예인 이동완료(접현)
   var tugRecover = inputs.tugTimeHours; // 예인 전체 완료(입항)
   var droneRecoverSuccess = eWait + inputs.droneTimeHours;
 
@@ -304,18 +336,25 @@ function buildReasonLines(plans, winner, uncertain, tolerancePct) {
   return lines;
 }
 
-function buildAllPlans(inputs, wm) {
+/**
+ * 네 계획을 전부 만든다. wmDroneFirst/wmDroneTug는 각자 자기 자신의 대기한도 최적화 결과여야
+ * 한다(evaluate()/sensitivityCheck() 모두 waitModel()을 resolveFn별로 따로 호출해 넘긴다) —
+ * 한쪽 wm을 다른 쪽에 재사용하면 안 된다(바로 이번에 고친 버그).
+ */
+function buildAllPlans(inputs, wmDroneFirst, wmDroneTug) {
   return applyExclusions(inputs, [
-    planDroneFirst(inputs, wm),
+    planDroneFirst(inputs, wmDroneFirst),
     planBoatTeam(inputs),
     planTug(inputs),
-    planDroneTug(inputs, wm),
+    planDroneTug(inputs, wmDroneTug),
   ]);
 }
 
 /**
  * 민감도: pFix/비용비율/현재풍속을 하나씩(±, 교차조합 없음) 바꿔 추천이 바뀌는지 본다.
  * 어떤 변수·방향이 뒤집었는지(flippedBy)도 같이 돌려줘 화면에 구체적으로 보여줄 수 있게 한다.
+ * 변형마다 드론 우선·드론+예인 병행의 최적 대기한도를 각자 다시 계산한다(한쪽을 다른 쪽에
+ * 재사용하지 않음 — baseline 계산과 동일한 원칙).
  */
 function sensitivityCheck(inputs, baselineWinnerId) {
   var tol = inputs.config.recommendTolerancePct;
@@ -334,8 +373,9 @@ function sensitivityCheck(inputs, baselineWinnerId) {
   variants.forEach(function (v) {
     var vi = Object.assign({}, inputs, v.patch);
     if (vi.emergency) return;
-    var wm2 = waitModel(vi);
-    var plans2 = buildAllPlans(vi, wm2);
+    var wmDroneFirst2 = waitModel(vi, droneFirstResolve);
+    var wmDroneTug2 = waitModel(vi, droneTugResolve);
+    var plans2 = buildAllPlans(vi, wmDroneFirst2, wmDroneTug2);
     var w2 = recommend(plans2, tol);
     if (!w2 || w2.id !== baselineWinnerId) flippedBy.push({ label: v.label, newWinnerId: w2 ? w2.id : null });
   });
@@ -347,26 +387,33 @@ function sensitivityUncertain(inputs, baselineWinnerId) {
   return sensitivityCheck(inputs, baselineWinnerId).uncertain;
 }
 
-/** 메인 엔트리. */
+/**
+ * 메인 엔트리. 드론 우선·드론+예인 병행은 각자 자기 자신의 통항영향해소를 최소화하는 대기
+ * 한도를 따로 계산한다(waitModels.drone_first / waitModels.drone_tug) — 화면은 실제 승자
+ * 계획의 waitModels[winner.id]를 보여줘야 한다(승자가 보트/예인이면 대기 한도 자체가 없음).
+ */
 function evaluate(inputs) {
   if (inputs.emergency) {
     return { emergency: true, plans: [], winner: null, uncertain: false,
              reasonLines: buildReasonLines([], null, false) };
   }
   var tol = inputs.config.recommendTolerancePct;
-  var wm = waitModel(inputs);
-  var plans = buildAllPlans(inputs, wm);
+  var wmDroneFirst = waitModel(inputs, droneFirstResolve);
+  var wmDroneTug = waitModel(inputs, droneTugResolve);
+  var plans = buildAllPlans(inputs, wmDroneFirst, wmDroneTug);
   var winner = recommend(plans, tol);
   var sensitivity = winner ? sensitivityCheck(inputs, winner.id) : { uncertain: false, flippedBy: [] };
   return { emergency: false, plans: plans, winner: winner, uncertain: sensitivity.uncertain,
            flippedBy: sensitivity.flippedBy,
-           reasonLines: buildReasonLines(plans, winner, sensitivity.uncertain, tol), waitModel: wm };
+           reasonLines: buildReasonLines(plans, winner, sensitivity.uncertain, tol),
+           waitModels: { drone_first: wmDroneFirst, drone_tug: wmDroneTug } };
 }
 
 var EXPORTS = {
   HOURS: HOURS, findPhRow: findPhRow, pOpenPoints: pOpenPoints, interpLinear: interpLinear,
   pOpenAt: pOpenAt, expectedWaitGivenSuccess: expectedWaitGivenSuccess, waitModel: waitModel,
   findOptimalWaitCap: findOptimalWaitCap, droneFirstResolve: droneFirstResolve,
+  droneTugResolve: droneTugResolve, tugResolveHours: tugResolveHours,
   requiredPSuccessForDroneWin: requiredPSuccessForDroneWin,
   planDroneFirst: planDroneFirst, planBoatTeam: planBoatTeam, planTug: planTug, planDroneTug: planDroneTug,
   buildAllPlans: buildAllPlans, recommend: recommend, sensitivityUncertain: sensitivityUncertain,

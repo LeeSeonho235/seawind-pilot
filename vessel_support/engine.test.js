@@ -200,6 +200,40 @@ test("8) 상황 프리셋 A(드론 승) != 프리셋 B(보트 승)", () => {
   assert.notEqual(resultA.winner.id, resultB.winner.id);
 });
 
+test("11) 병행의 최적 대기 한도는 드론 우선과 독립적으로 선택된다(풍속13, 보트8h)", () => {
+  // 버그: planDroneTug가 드론 우선 기준(droneFirstResolve)으로 고른 대기한도를 재사용하고
+  // 있었다. 드론 우선과 병행은 실패 분기의 귀결이 다르므로(보트 전환 vs 이미 병행 중인 예인)
+  // 최적 대기한도도 다를 수 있어야 한다 - 이 상황에서는 실제로 다르다(0.5h vs 6h).
+  const inputs = baseInputs({ currentWindSpeed: 13, boatTimeHours: 8, hMaxHours: 6 });
+  const wmDroneFirst = engine.waitModel(inputs, engine.droneFirstResolve);
+  const wmDroneTug = engine.waitModel(inputs, engine.droneTugResolve);
+  assert.notEqual(wmDroneFirst.optimalCapHours, wmDroneTug.optimalCapHours);
+
+  const result = engine.evaluate(inputs);
+  assert.equal(result.waitModels.drone_first.optimalCapHours, wmDroneFirst.optimalCapHours);
+  assert.equal(result.waitModels.drone_tug.optimalCapHours, wmDroneTug.optimalCapHours);
+});
+
+test("12) 병행의 최적 대기 한도는 허용 상한 이하 후보 중 최대값이다(동률이면 짧은 쪽)", () => {
+  // droneTugResolve()는 capHours가 커질수록(=pSuccess가 커질수록) 해소시간이 줄거나 그대로다
+  // (실패해도 예인이 이미 진행 중이라 더 손해볼 게 없다) - 그래서 손해가 없는 한 가장 긴
+  // 후보(=허용 최대 대기)를 고르는 게 최적이어야 한다. 허용 최대 대기를 후보 값들로 바꿔가며
+  // 매번 "그 상한과 같은 후보"가 선택되는지 직접 확인한다(효과가 포화돼 동률이 나는 경우는
+  // 후보 목록 중 가장 작은 후보로 개별 확인).
+  const candidates = [1, 2, 3, 4, 6];
+  candidates.forEach((cap) => {
+    const inputs = baseInputs({ currentWindSpeed: 11, boatTimeHours: 8, hMaxHours: cap });
+    const wm = engine.waitModel(inputs, engine.droneTugResolve);
+    assert.equal(wm.optimalCapHours, cap, `hMaxHours=${cap}인데 선택된 capHours=${wm.optimalCapHours}`);
+  });
+
+  // 포화(동률) 구간 확인: pFix=0(드론이 아예 실패)이면 capHours가 어떤 값이든 resolve가
+  // tugResolveHours로 전부 동일하다 - 이때는 동률 규칙에 따라 가장 짧은 후보(0.5h)를 골라야 한다.
+  const saturated = baseInputs({ currentWindSpeed: 11, boatTimeHours: 8, hMaxHours: 6, pFix: 0 });
+  const wmSaturated = engine.waitModel(saturated, engine.droneTugResolve);
+  assert.equal(wmSaturated.optimalCapHours, 0.5);
+});
+
 test("10) 기상 확률(p_h) 입력이 추천을 바꾼다(프리셋 C형 상황: 전부 0으로 두면 drone_tug->tug)", () => {
   const scenario = baseInputs({
     currentWindSpeed: 11, boatTimeHours: 8, pFix: 0.9, droneTimeHours: 1, tugTimeHours: 10,
