@@ -1,0 +1,380 @@
+/*
+ * SeaWind Pilot - 부산항 고장 선박 지원 의사결정 엔진 (시연 MVP).
+ *
+ * 입력 풍속이 기준(10 m/s, p_h 조회표와 동일)을 넘었을 때 "드론 우선", "보트 정비팀",
+ * "예인", "드론+예인 병행" 4개 계획을 비교해 추천한다. 모든 계산은 기대값(expected value)
+ * 근사이며, 모의 데모용 가정값을 많이 포함한다(화면 고지문 참고).
+ *
+ * 브라우저 <script>와 node require 양쪽에서 쓰도록 UMD 없이 파일 끝에서 분기한다.
+ */
+
+var HOURS = [1, 2, 3, 4, 6];
+
+/** p_h 조회표(data/ph_table_thr10.json의 rows)에서 현재 풍속이 속한 행을 찾는다. */
+function findPhRow(phTable, ws) {
+  var rows = phTable.rows;
+  for (var i = 0; i < rows.length; i++) {
+    var r = rows[i];
+    if (ws >= r.ws_lo && ws < r.ws_hi) return r;
+  }
+  // 범위 밖(10 m/s 미만 또는 표 최대치 이상)이면 가장 가까운 행으로 clamp.
+  return ws < rows[0].ws_lo ? rows[0] : rows[rows.length - 1];
+}
+
+/** 행의 H별 p_mean_mono를 (0,0),(1,p1),(2,p2),(3,p3),(4,p4),(6,p6) 점으로 변환한다. */
+function pOpenPoints(row) {
+  var pts = [{ h: 0, p: 0 }];
+  for (var i = 0; i < HOURS.length; i++) {
+    var H = HOURS[i];
+    var cell = row.H[String(H)];
+    pts.push({ h: H, p: cell && cell.n > 0 ? cell.p_mean_mono : pts[pts.length - 1].p });
+  }
+  return pts;
+}
+
+/** 구간선형보간. h는 [0, 마지막 포인트] 밖이면 clamp. */
+function interpLinear(points, h) {
+  if (h <= points[0].h) return points[0].p;
+  var last = points[points.length - 1];
+  if (h >= last.h) return last.p;
+  for (var i = 0; i < points.length - 1; i++) {
+    var a = points[i], b = points[i + 1];
+    if (h >= a.h && h <= b.h) {
+      var t = (h - a.h) / (b.h - a.h);
+      return a.p + t * (b.p - a.p);
+    }
+  }
+  return last.p;
+}
+
+/** F(h) = pOpen(h), hMaxHours에서 clamp. pSuccess = F(hMaxHours). */
+function pOpenAt(points, h, hMaxHours) {
+  return interpLinear(points, Math.min(h, hMaxHours));
+}
+
+/**
+ * 성공(= hMaxHours 안에 열림) 조건부 기대 대기시간.
+ * points 구간을 선형으로 보고, 각 구간을 밀도 f=(p1-p0)/(h1-h0)로 취급해
+ * ∫ h*f dh 를 구간별로 적분(닫힌형: f*(h1^2-h0^2)/2), hMaxHours에서 자른다.
+ */
+function expectedWaitGivenSuccess(points, hMaxHours, pSuccess) {
+  if (pSuccess <= 0) return null; // 성공 분기 확률이 0에 가까워 기대 대기시간은 의미 없음
+  var numerator = 0;
+  for (var i = 0; i < points.length - 1; i++) {
+    var a = points[i], b = points[i + 1];
+    if (a.h >= hMaxHours) break;
+    var h1 = Math.min(b.h, hMaxHours);
+    if (h1 <= a.h) continue;
+    var f = (b.p - a.p) / (b.h - a.h);
+    numerator += f * (h1 * h1 - a.h * a.h) / 2;
+  }
+  return numerator / pSuccess;
+}
+
+/**
+ * 드론 "실패"(= 그 대기 한도 안에 못 열림) 분기의 기대 통항영향해소시간을 계산한다.
+ * findOptimalWaitCap()이 후보별로 비교할 때, planDroneFirst()가 실제 계획을 만들 때
+ * 둘 다 이 식을 쓴다(식이 둘로 갈라지지 않게).
+ */
+function droneFirstResolve(inputs, pSuccess, eWait, capHours, pFix) {
+  var droneRecoverSuccess = (eWait || 0) + inputs.droneTimeHours;
+  return pSuccess * pFix * droneRecoverSuccess
+    + pSuccess * (1 - pFix) * (droneRecoverSuccess + inputs.boatTimeHours)
+    + (1 - pSuccess) * (capHours + inputs.boatTimeHours);
+}
+
+/**
+ * 대기 한도 최적화: config.waitCapCandidates(사전 고정, 0h 제외 — 0h는 "바로 보트"와 같아
+ * 후보에 안 넣는다) 중 "허용 최대 대기"(inputs.hMaxHours) 이하인 것만 보고, 드론 우선 계획의
+ * 기대 통항영향해소가 최소인 한도를 고른다(동률이면 짧은 쪽). 0.5h는 p_h 조회표의 실제 격자점
+ * (H=1,2,3,4,6)이 아니라 (0,0)과 H=1 사이의 선형보간 추정값이다(그 구간만, 격자점은 보간 없음).
+ */
+function findOptimalWaitCap(inputs) {
+  var row = findPhRow(inputs.phTable, inputs.currentWindSpeed);
+  var points = pOpenPoints(row);
+  var candidates = inputs.config.waitCapCandidates.filter(function (h) {
+    return h > 0 && h <= inputs.hMaxHours;
+  });
+  if (!candidates.length) {
+    // 허용 최대 대기가 가장 작은 후보(0.5h)보다도 작으면 대기 자체가 불가능 -> 보트와 동일.
+    return { capHours: 0, pSuccess: 0, eWait: null, interpolated: false, row: row,
+             note: "허용 최대 대기가 최소 후보(0.5h)보다 작아 대기 불가(= 즉시 보트와 동일)" };
+  }
+  var best = null;
+  candidates.forEach(function (h) {
+    var pSuccess = pOpenAt(points, h, h);
+    var eWait = expectedWaitGivenSuccess(points, h, pSuccess);
+    var resolve = droneFirstResolve(inputs, pSuccess, eWait, h, inputs.pFix);
+    if (!best || resolve < best.resolve - 1e-9
+        || (Math.abs(resolve - best.resolve) < 1e-9 && h < best.capHours)) {
+      best = { capHours: h, pSuccess: pSuccess, eWait: eWait, resolve: resolve };
+    }
+  });
+  return { capHours: best.capHours, pSuccess: best.pSuccess, eWait: best.eWait,
+           interpolated: best.capHours === 0.5, row: row };
+}
+
+/**
+ * 설명용 근사: "capHours 안에 열릴 확률(pSuccess)이 얼마면 드론 우선이 보트 정비팀을 이길까"를
+ * 역산한다. 실제 p_h 곡선 모양은 모르는 채로 던지는 가상의 질문이라, (0,0)~(capHours,pSuccess)
+ * 균등 선형(기대 대기시간=capHours/2)이라고 가정한다 — 엔진이 실제로 쓰는 보간과 같은 방식이라
+ * capHours가 p_h 격자점(1,2,3,4,6)일 때는 실제 모델과도 맞아떨어진다. "이기려면"은 추천 규칙의
+ * 동률 허용오차(tol)까지 반영해, 보트/(1+tol) 밑으로 내려가는 지점을 찾는다(= 비용이 더 싼
+ * 보트와의 동률 비교에서도 이기는 지점). 이분법으로 풀며, 그런 pSuccess가 없으면(보트가 항상
+ * 이기거나 항상 짐) null을 돌려준다.
+ */
+function requiredPSuccessForDroneWin(inputs, capHours) {
+  var tol = inputs.config.recommendTolerancePct;
+  var boatResolve = inputs.boatTimeHours; // planBoatTeam()과 동일(해소=복구=보트시간)
+  var target = boatResolve / (1 + tol);
+  function resolveAt(pSuccess) {
+    var eWait = capHours / 2; // 균등 선형 가정
+    return droneFirstResolve(inputs, pSuccess, eWait, capHours, inputs.pFix);
+  }
+  var at0 = resolveAt(0), at1 = resolveAt(1);
+  if (at1 >= target) return null; // pSuccess=1이어도 못 이김
+  if (at0 <= target) return 0; // pSuccess=0에서도 이미 이김(사실상 거의 없음)
+  var lo = 0, hi = 1;
+  for (var i = 0; i < 40; i++) {
+    var mid = (lo + hi) / 2;
+    if (resolveAt(mid) > target) lo = mid; else hi = mid;
+  }
+  return hi;
+}
+
+/** 입력에서 현재 풍속/허용 최대 대기 기준 pSuccess, EWait, 최적 대기한도를 계산한다. */
+function waitModel(inputs) {
+  var windThreshold = inputs.config.windThreshold;
+  if (inputs.currentWindSpeed <= windThreshold) {
+    return { droneImmediate: true, pSuccess: 1, eWait: 0, optimalCapHours: 0, interpolated: false,
+             note: "단순화: 돌풍·30분 지속 조건을 무시하고 기준(" + windThreshold + "m/s) 이하면 즉시 출발 가능으로 가정" };
+  }
+  var opt = findOptimalWaitCap(inputs);
+  return { droneImmediate: false, pSuccess: opt.pSuccess, eWait: opt.eWait,
+           optimalCapHours: opt.capHours, interpolated: opt.interpolated, phRow: opt.row, note: opt.note };
+}
+
+/**
+ * 계획1: 드론 우선(즉시 또는 대기 후). 보트는 선박을 옮기지 않으므로 통항영향해소=자체복구
+ * (수리 완료 시각)이다. 드론이 실패해 보트로 전환하는 분기도 보트 자체복구 시각까지를 해소로 본다.
+ */
+function planDroneFirst(inputs, wm) {
+  var eWait = wm.eWait || 0;
+  var pSuccess = wm.pSuccess;
+  var pFix = inputs.pFix;
+  // droneImmediate면 대기 자체가 없으니 capHours=0(실패분기 prob도 1-pSuccess=0이라 안 쓰임).
+  var capHours = wm.droneImmediate ? 0 : wm.optimalCapHours;
+  var droneRecoverSuccess = eWait + inputs.droneTimeHours;
+  var branches = [
+    { prob: pSuccess * pFix, recover: droneRecoverSuccess, resolve: droneRecoverSuccess },
+    { prob: pSuccess * (1 - pFix),
+      recover: droneRecoverSuccess + inputs.boatTimeHours, resolve: droneRecoverSuccess + inputs.boatTimeHours },
+    { prob: 1 - pSuccess,
+      recover: capHours + inputs.boatTimeHours, resolve: capHours + inputs.boatTimeHours },
+  ];
+  return summarizePlan("drone_first", "드론 우선(즉시 또는 대기 후)", branches,
+    branches[0].prob, 1 + inputs.config.boatCostRatio);
+}
+
+/**
+ * 계획2: 보트 정비팀(단독). 날씨 무관(단순화)로 결정적 시간. 보트는 선박을 옮기지 않으므로
+ * 통항영향해소=자체복구(수리 완료 시각), 중간에 "접현만으로 해소"되는 지점은 없다.
+ * 보트 정비 성공확률(p_boat)은 엔진에 없고 config.pBoatSuccess=1.0(항상 성공)으로 가정한다.
+ */
+function planBoatTeam(inputs) {
+  var recover = inputs.boatTimeHours;
+  var resolve = inputs.boatTimeHours;
+  return summarizePlan("boat_team", "보트 정비팀", [{ prob: 1, recover: recover, resolve: resolve }],
+    0, inputs.config.boatCostRatio, /*flatCost*/ inputs.config.boatCostRatio);
+}
+
+/**
+ * 계획3: 예인(단독). 예인은 수리 전에도 선박을 이동시켜 통항영향을 해소할 수 있는 유일한
+ * 수단이다: 통항영향해소=준비+이동+접현(연결)까지, 자체복구(=입항완료)=전체(준비+이동+접현+작업).
+ */
+function planTug(inputs) {
+  var prep = inputs.tugTimeHours * inputs.config.tugPrepFraction;
+  var postPrep = inputs.tugTimeHours * (1 - inputs.config.tugPrepFraction);
+  var recover = inputs.tugTimeHours;
+  var resolve = prep + postPrep * inputs.config.tugConnectFraction;
+  return summarizePlan("tug", "예인", [{ prob: 1, recover: recover, resolve: resolve }],
+    0, inputs.tugToDroneCostRatio, /*flatCost*/ inputs.tugToDroneCostRatio);
+}
+
+/**
+ * 계획4: 드론 + 예인 병행. 예인은 드론의 성공·실패와 무관하게 처음부터(t=0) 병행 진행한다
+ * (겹치는 시간 비합산: 드론 실패를 "기다렸다가" 예인을 추가로 더하지 않는다 — 예인은 애초에
+ * 드론과 상관없이 자기 속도로 진행 중이었다).
+ *  - 드론 성공: 통항영향해소 = 드론 수리성공 시각과 예인 이동완료(접현까지) 시각 중 빠른 쪽,
+ *    자체복구 = 드론 수리성공 시각(드론이 고쳤으므로 예인은 더 이상 의미 없음).
+ *  - 드론 실패("예인 대기": 보트를 추가로 투입하지 않고, 처음부터 병행 중이던 예인이 그대로
+ *    완료될 때까지 기다린다): 통항영향해소=예인 이동완료 시각, 자체복구(=입항완료)=예인 전체
+ *    완료 시각. 둘 다 드론이 실패하기까지 걸린 시간(T_fail)과 무관하다(이미 병행 중이었으므로).
+ */
+function planDroneTug(inputs, wm) {
+  var eWait = wm.eWait || 0;
+  var pSuccess = wm.pSuccess;
+  var pFix = inputs.pFix;
+  var tugPrep = inputs.tugTimeHours * inputs.config.tugPrepFraction;
+  var tugPost = inputs.tugTimeHours * (1 - inputs.config.tugPrepFraction);
+  var tugResolve = tugPrep + tugPost * inputs.config.tugConnectFraction; // 예인 이동완료(접현)
+  var tugRecover = inputs.tugTimeHours; // 예인 전체 완료(입항)
+  var droneRecoverSuccess = eWait + inputs.droneTimeHours;
+
+  var branches = [
+    { prob: pSuccess * pFix, recover: droneRecoverSuccess,
+      resolve: Math.min(droneRecoverSuccess, tugResolve) },
+    { prob: pSuccess * (1 - pFix) + (1 - pSuccess), recover: tugRecover, resolve: tugResolve },
+  ];
+  // 비용지수: 드론 성공 분기(branches[0])는 "1"(드론 비용)만 들어간다 — 이 분기에서는 병행
+  // 중이던 예인을 취소하게 되는데, 그 취소료는 반영되어 있지 않다(가정, README/DEVLOG 참고).
+  return summarizePlan("drone_tug", "드론 + 예인 병행", branches,
+    branches[0].prob, 1 + inputs.tugToDroneCostRatio);
+}
+
+/**
+ * 분기들의 기대값을 합쳐 계획 결과를 만든다.
+ * flatCost가 주어지면(보트/예인 단독) costIndex는 그 값 그대로, 아니면
+ * costIndex = P(성공)*1 + P(실패)*failureMultiplier 로 계산한다.
+ */
+function summarizePlan(id, label, branches, pSuccessOnly, failureMultiplier, flatCost) {
+  var recover = 0, resolve = 0, probSum = 0;
+  for (var i = 0; i < branches.length; i++) {
+    recover += branches[i].prob * branches[i].recover;
+    resolve += branches[i].prob * branches[i].resolve;
+    probSum += branches[i].prob;
+  }
+  var costIndex = flatCost !== undefined ? flatCost
+    : pSuccessOnly * 1 + (1 - pSuccessOnly) * failureMultiplier;
+  return { id: id, label: label, excluded: false, reason: null,
+           selfRecoveryHours: recover, trafficResolveHours: resolve, costIndex: costIndex,
+           probCheckSum: probSum };
+}
+
+/** 제외 규칙 적용. emergency면 전체 비교 중단을 알리는 특수 결과를 돌려준다. */
+function applyExclusions(inputs, plans) {
+  var weightExceeded = inputs.partWeightKg > inputs.config.droneMaxPayloadKg;
+  var zoneBlocked = !inputs.droneApprovalZoneOk;
+  var tugUnknown = !inputs.tugAvailabilityKnown;
+  var noOnboardRepair = !inputs.onboardRepairPossible;
+  plans.forEach(function (p) {
+    var reasons = [];
+    if ((p.id === "drone_first" || p.id === "drone_tug") && weightExceeded) reasons.push("부품 무게 초과");
+    if ((p.id === "drone_first" || p.id === "drone_tug") && zoneBlocked) reasons.push("드론 승인구역 밖/접근 제한");
+    if ((p.id === "drone_first" || p.id === "drone_tug") && noOnboardRepair) reasons.push("선내 정비 불가");
+    if ((p.id === "tug" || p.id === "drone_tug") && tugUnknown) reasons.push("예인 가용성 미확인");
+    if (reasons.length) { p.excluded = true; p.reason = reasons.join("; "); }
+  });
+  return plans;
+}
+
+/**
+ * D3: 통항영향해소시간 최소 -> tolerancePct 이내 동률이면 비용지수 최소로 재선택.
+ * tolerancePct는 "운영자가 바꿀 수 있는 허용오차"로, 보통 config.recommendTolerancePct(기본값
+ * 팀 설정 0.05=5%)에서 온다. 명시적으로 안 주면 0.05로 fallback한다.
+ */
+function recommend(plans, tolerancePct) {
+  var tol = typeof tolerancePct === "number" ? tolerancePct : 0.05;
+  var active = plans.filter(function (p) { return !p.excluded; });
+  if (active.length === 0) return null;
+  var minResolve = Math.min.apply(null, active.map(function (p) { return p.trafficResolveHours; }));
+  var tied = active.filter(function (p) { return p.trafficResolveHours <= minResolve * (1 + tol); });
+  tied.sort(function (a, b) { return a.costIndex - b.costIndex; });
+  return tied[0];
+}
+
+/** 추천 근거 3~4줄. */
+function buildReasonLines(plans, winner, uncertain, tolerancePct) {
+  if (!winner) return ["비상 대응 상태라 계획 비교를 중단했습니다."];
+  var tol = typeof tolerancePct === "number" ? tolerancePct : 0.05;
+  var lines = [];
+  lines.push("추천: " + winner.label + " (통항영향해소 " + winner.trafficResolveHours.toFixed(2)
+    + "h 최소" + (plans.some(function (p) { return !p.excluded && p.id !== winner.id && p.trafficResolveHours <= winner.trafficResolveHours * (1 + tol); })
+      ? ", 동률권(허용오차 " + Math.round(tol * 100) + "%) 중 비용지수(" + winner.costIndex.toFixed(2) + ") 최소" : "") + ")");
+  lines.push("자체복구 " + winner.selfRecoveryHours.toFixed(2) + "h, 통항영향해소 "
+    + winner.trafficResolveHours.toFixed(2) + "h, 의사결정비용(상대지수) " + winner.costIndex.toFixed(2) + "(드론 출동=1 기준)");
+  var excluded = plans.filter(function (p) { return p.excluded; });
+  if (excluded.length) {
+    lines.push("제외: " + excluded.map(function (p) { return p.label + "(" + p.reason + ")"; }).join(", "));
+  }
+  if (uncertain) {
+    lines.push("결정 불확실성 높음 — p_fix·비용비율·현재풍속 중 하나만 바뀌어도 추천이 달라집니다. "
+      + "기준(10 m/s) 근처는 원래 판단이 어려운 구간이라는 뜻이니 추가 진단이 필요합니다.");
+  }
+  return lines;
+}
+
+function buildAllPlans(inputs, wm) {
+  return applyExclusions(inputs, [
+    planDroneFirst(inputs, wm),
+    planBoatTeam(inputs),
+    planTug(inputs),
+    planDroneTug(inputs, wm),
+  ]);
+}
+
+/**
+ * 민감도: pFix/비용비율/현재풍속을 하나씩(±, 교차조합 없음) 바꿔 추천이 바뀌는지 본다.
+ * 어떤 변수·방향이 뒤집었는지(flippedBy)도 같이 돌려줘 화면에 구체적으로 보여줄 수 있게 한다.
+ */
+function sensitivityCheck(inputs, baselineWinnerId) {
+  var tol = inputs.config.recommendTolerancePct;
+  var s = inputs.config.sensitivity;
+  var variants = [
+    { label: "p_fix -" + s.pFixDelta, patch: { pFix: Math.max(0, inputs.pFix - s.pFixDelta) } },
+    { label: "p_fix +" + s.pFixDelta, patch: { pFix: Math.min(1, inputs.pFix + s.pFixDelta) } },
+    { label: "비용비율 -" + Math.round(s.costRatioPct * 100) + "%",
+      patch: { tugToDroneCostRatio: Math.max(0, inputs.tugToDroneCostRatio * (1 - s.costRatioPct)) } },
+    { label: "비용비율 +" + Math.round(s.costRatioPct * 100) + "%",
+      patch: { tugToDroneCostRatio: inputs.tugToDroneCostRatio * (1 + s.costRatioPct) } },
+    { label: "현재풍속 -" + s.windDelta + "m/s", patch: { currentWindSpeed: Math.max(0, inputs.currentWindSpeed - s.windDelta) } },
+    { label: "현재풍속 +" + s.windDelta + "m/s", patch: { currentWindSpeed: inputs.currentWindSpeed + s.windDelta } },
+  ];
+  var flippedBy = [];
+  variants.forEach(function (v) {
+    var vi = Object.assign({}, inputs, v.patch);
+    if (vi.emergency) return;
+    var wm2 = waitModel(vi);
+    var plans2 = buildAllPlans(vi, wm2);
+    var w2 = recommend(plans2, tol);
+    if (!w2 || w2.id !== baselineWinnerId) flippedBy.push({ label: v.label, newWinnerId: w2 ? w2.id : null });
+  });
+  return { uncertain: flippedBy.length > 0, flippedBy: flippedBy };
+}
+
+/** 하위호환용: uncertain 여부만 필요할 때. */
+function sensitivityUncertain(inputs, baselineWinnerId) {
+  return sensitivityCheck(inputs, baselineWinnerId).uncertain;
+}
+
+/** 메인 엔트리. */
+function evaluate(inputs) {
+  if (inputs.emergency) {
+    return { emergency: true, plans: [], winner: null, uncertain: false,
+             reasonLines: buildReasonLines([], null, false) };
+  }
+  var tol = inputs.config.recommendTolerancePct;
+  var wm = waitModel(inputs);
+  var plans = buildAllPlans(inputs, wm);
+  var winner = recommend(plans, tol);
+  var sensitivity = winner ? sensitivityCheck(inputs, winner.id) : { uncertain: false, flippedBy: [] };
+  return { emergency: false, plans: plans, winner: winner, uncertain: sensitivity.uncertain,
+           flippedBy: sensitivity.flippedBy,
+           reasonLines: buildReasonLines(plans, winner, sensitivity.uncertain, tol), waitModel: wm };
+}
+
+var EXPORTS = {
+  HOURS: HOURS, findPhRow: findPhRow, pOpenPoints: pOpenPoints, interpLinear: interpLinear,
+  pOpenAt: pOpenAt, expectedWaitGivenSuccess: expectedWaitGivenSuccess, waitModel: waitModel,
+  findOptimalWaitCap: findOptimalWaitCap, droneFirstResolve: droneFirstResolve,
+  requiredPSuccessForDroneWin: requiredPSuccessForDroneWin,
+  planDroneFirst: planDroneFirst, planBoatTeam: planBoatTeam, planTug: planTug, planDroneTug: planDroneTug,
+  buildAllPlans: buildAllPlans, recommend: recommend, sensitivityUncertain: sensitivityUncertain,
+  sensitivityCheck: sensitivityCheck, evaluate: evaluate,
+};
+
+if (typeof module !== "undefined" && module.exports) {
+  module.exports = EXPORTS;
+} else {
+  this.SeaWindEngine = EXPORTS;
+}
