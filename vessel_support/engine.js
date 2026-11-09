@@ -283,41 +283,60 @@ function summarizePlan(id, label, branches, pSuccessOnly, failureMultiplier, fla
            probCheckSum: probSum };
 }
 
-/** 제외 규칙 적용. emergency면 전체 비교 중단을 알리는 특수 결과를 돌려준다. */
+/**
+ * 제외 규칙 적용. emergency면 전체 비교 중단을 알리는 특수 결과를 돌려준다.
+ * mannedApproachRisk(유인 접근 위험, 기본 OFF): ON이면 사람이 배에 올라야 하는 수단(보트
+ * 정비팀·예인·드론+예인 병행)을 전부 제외한다 — 안전 항로 안/밖 등 단계적인 실제 위험을 켜고
+ * 끄는 토글로 단순화한 것이다. 이 경우 수리 전 통항영향해소 수단(예인)이 없으므로, 남는 계획이
+ * 드론 우선뿐이면 그 통항영향해소=드론 수리 완료 시각(원래도 resolve===recover였던 값 그대로).
+ */
 function applyExclusions(inputs, plans) {
   var weightExceeded = inputs.partWeightKg > inputs.config.droneMaxPayloadKg;
   var zoneBlocked = !inputs.droneApprovalZoneOk;
   var tugUnknown = !inputs.tugAvailabilityKnown;
   var noOnboardRepair = !inputs.onboardRepairPossible;
+  var mannedRisk = !!inputs.mannedApproachRisk;
   plans.forEach(function (p) {
     var reasons = [];
     if ((p.id === "drone_first" || p.id === "drone_tug") && weightExceeded) reasons.push("부품 무게 초과");
     if ((p.id === "drone_first" || p.id === "drone_tug") && zoneBlocked) reasons.push("드론 승인구역 밖/접근 제한");
     if ((p.id === "drone_first" || p.id === "drone_tug") && noOnboardRepair) reasons.push("선내 정비 불가");
     if ((p.id === "tug" || p.id === "drone_tug") && tugUnknown) reasons.push("예인 가용성 미확인");
+    if ((p.id === "boat_team" || p.id === "tug" || p.id === "drone_tug") && mannedRisk) reasons.push("유인 접근 위험");
     if (reasons.length) { p.excluded = true; p.reason = reasons.join("; "); }
   });
   return plans;
 }
 
 /**
- * D3: 통항영향해소시간 최소 -> tolerancePct 이내 동률이면 비용지수 최소로 재선택.
- * tolerancePct는 "운영자가 바꿀 수 있는 허용오차"로, 보통 config.recommendTolerancePct(기본값
- * 팀 설정 0.05=5%)에서 온다. 명시적으로 안 주면 0.05로 fallback한다.
+ * D3: metricKey(기본 trafficResolveHours = 관제 관점) 최소 -> tolerancePct 이내 동률이면
+ * 비용지수 최소로 재선택. tolerancePct는 "운영자가 바꿀 수 있는 허용오차"로, 보통
+ * config.recommendTolerancePct(기본값 팀 설정 0.05=5%)에서 온다. 명시적으로 안 주면 0.05로
+ * fallback한다. metricKey에 "selfRecoveryHours"를 주면 선사 관점(자체복구 최소)이 되며, 동률
+ * 규칙(5% 허용오차 -> 비용지수)은 두 관점에 동일하게 적용한다.
  */
-function recommend(plans, tolerancePct) {
+function recommend(plans, tolerancePct, metricKey) {
   var tol = typeof tolerancePct === "number" ? tolerancePct : 0.05;
+  var key = metricKey || "trafficResolveHours";
   var active = plans.filter(function (p) { return !p.excluded; });
   if (active.length === 0) return null;
-  var minResolve = Math.min.apply(null, active.map(function (p) { return p.trafficResolveHours; }));
-  var tied = active.filter(function (p) { return p.trafficResolveHours <= minResolve * (1 + tol); });
+  var minMetric = Math.min.apply(null, active.map(function (p) { return p[key]; }));
+  var tied = active.filter(function (p) { return p[key] <= minMetric * (1 + tol); });
   tied.sort(function (a, b) { return a.costIndex - b.costIndex; });
   return tied[0];
 }
 
-/** 추천 근거 3~4줄. */
+/**
+ * 추천 근거 3~4줄. winner가 없을 때 두 경우를 구분한다: emergency(plans가 원래 빈 배열로
+ * 들어옴)와, 제외 규칙(유인 접근 위험 + 드론 승인구역 밖 등 중첩)으로 네 계획이 전부 제외돼
+ * 남는 후보가 0개인 경우(plans는 채워져 있지만 전부 excluded) — 후자는 "운영자 판단 필요".
+ */
 function buildReasonLines(plans, winner, uncertain, tolerancePct) {
-  if (!winner) return ["비상 대응 상태라 계획 비교를 중단했습니다."];
+  if (!winner) {
+    if (!plans || plans.length === 0) return ["비상 대응 상태라 계획 비교를 중단했습니다."];
+    return ["남는 후보가 0개라 계획 비교를 중단했습니다 — 운영자 판단 필요.",
+      "제외: " + plans.map(function (p) { return p.label + "(" + p.reason + ")"; }).join(", ")];
+  }
   var tol = typeof tolerancePct === "number" ? tolerancePct : 0.05;
   var lines = [];
   lines.push("추천: " + winner.label + " (통항영향해소 " + winner.trafficResolveHours.toFixed(2)
@@ -391,19 +410,26 @@ function sensitivityUncertain(inputs, baselineWinnerId) {
  * 메인 엔트리. 드론 우선·드론+예인 병행은 각자 자기 자신의 통항영향해소를 최소화하는 대기
  * 한도를 따로 계산한다(waitModels.drone_first / waitModels.drone_tug) — 화면은 실제 승자
  * 계획의 waitModels[winner.id]를 보여줘야 한다(승자가 보트/예인이면 대기 한도 자체가 없음).
+ *
+ * 관점 2개: winner(관제 관점, 통항영향해소 최소 — 기존과 동일, 민감도 검사도 이 승자 기준)와
+ * winnerCarrier(선사 관점, 자체복구 최소)를 같은 plans·같은 5% 동률 규칙으로 각각 독립 계산한다.
+ * 둘이 다른 계획을 고르면 viewpointsDiffer=true(화면에서 "조율 필요" 표시용).
  */
 function evaluate(inputs) {
   if (inputs.emergency) {
-    return { emergency: true, plans: [], winner: null, uncertain: false,
-             reasonLines: buildReasonLines([], null, false) };
+    return { emergency: true, plans: [], winner: null, winnerCarrier: null, viewpointsDiffer: false,
+             uncertain: false, reasonLines: buildReasonLines([], null, false) };
   }
   var tol = inputs.config.recommendTolerancePct;
   var wmDroneFirst = waitModel(inputs, droneFirstResolve);
   var wmDroneTug = waitModel(inputs, droneTugResolve);
   var plans = buildAllPlans(inputs, wmDroneFirst, wmDroneTug);
   var winner = recommend(plans, tol);
+  var winnerCarrier = recommend(plans, tol, "selfRecoveryHours");
   var sensitivity = winner ? sensitivityCheck(inputs, winner.id) : { uncertain: false, flippedBy: [] };
-  return { emergency: false, plans: plans, winner: winner, uncertain: sensitivity.uncertain,
+  return { emergency: false, plans: plans, winner: winner, winnerCarrier: winnerCarrier,
+           viewpointsDiffer: !!(winner && winnerCarrier && winner.id !== winnerCarrier.id),
+           uncertain: sensitivity.uncertain,
            flippedBy: sensitivity.flippedBy,
            reasonLines: buildReasonLines(plans, winner, sensitivity.uncertain, tol),
            waitModels: { drone_first: wmDroneFirst, drone_tug: wmDroneTug } };

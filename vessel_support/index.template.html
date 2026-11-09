@@ -58,6 +58,10 @@
 <h2>입력</h2>
 <div class="grid" id="inputGrid"></div>
 <div class="toggles" id="toggleGrid" style="margin-top:10px;"></div>
+<div class="banner" id="mannedRiskNote" style="display:none; margin-top:10px;">
+  유인 접근 위험은 단계적인 실제 위험(안전 항로 안/밖 등)을 켜고 끄는 토글로 단순화한 것입니다.
+  이 경우 수리 전 통항 영향을 해소할 수단(예인)이 없어, 해소 시간 = 드론 수리 완료 시각입니다.
+</div>
 <div style="margin-top:12px;">
   <button id="presetA">드론이 이기는 조건 예시</button>
   <button id="presetB" class="secondary">보트가 이기는 조건 예시</button>
@@ -90,6 +94,17 @@
 <h2>추천</h2>
 <div class="card">
   <div id="winnerTitle" style="font-size:1.05rem; font-weight:700; margin-bottom:6px;"></div>
+  <div class="grid" style="grid-template-columns: 1fr 1fr; margin-bottom:8px;">
+    <div class="field">
+      <label>관제 관점 (통항영향해소 최소)</label>
+      <div id="viewpointControl" style="font-size:0.9rem; font-weight:600;"></div>
+    </div>
+    <div class="field">
+      <label>선사 관점 (자체복구 최소) — 선사는 시간과 비용을 함께 본다</label>
+      <div id="viewpointCarrier" style="font-size:0.9rem; font-weight:600;"></div>
+    </div>
+  </div>
+  <div id="viewpointDiffBadge" style="margin-bottom:6px;"></div>
   <div id="optimalCapLine" style="font-size:0.85rem; color:#2f6fd6; margin-bottom:6px;"></div>
   <div id="uncertainBadge"></div>
   <ul id="reasonLines" style="margin:10px 0 0; padding-left: 20px; line-height:1.6;"></ul>
@@ -137,6 +152,7 @@
     { key: "onboardRepairPossible", label: "선내 정비 가능", default: true },
     { key: "droneApprovalZoneOk", label: "드론 승인구역 내/접근 가능", default: true },
     { key: "tugAvailabilityKnown", label: "예인 가용성 확인됨", default: true },
+    { key: "mannedApproachRisk", label: "유인 접근 위험(ON 시 보트·예인·병행 제외)", default: false },
     { key: "emergency", label: "비상 상태", default: false },
   ];
   // 두 예시는 수단 시간·비용·풍속·허용 최대 대기를 전부 동일하게 두고, 정비 조건만 다르게 둔다.
@@ -287,6 +303,28 @@
     ul.innerHTML = result.reasonLines.map(function (l) { return "<li>" + l + "</li>"; }).join("");
   }
 
+  // 추천 카드: 관제 관점(기존 승자)과 선사 관점(자체복구 최소)을 나란히 보여준다. evaluate()가
+  // 이미 둘 다 계산해 result.winner/result.winnerCarrier/result.viewpointsDiffer로 돌려준다.
+  function renderViewpoints(result) {
+    var control = document.getElementById("viewpointControl");
+    var carrier = document.getElementById("viewpointCarrier");
+    var diffBadge = document.getElementById("viewpointDiffBadge");
+    if (result.emergency) { control.textContent = "-"; carrier.textContent = "-"; diffBadge.innerHTML = ""; return; }
+    control.textContent = result.winner
+      ? PLAN_LABEL[result.winner.id] + " (통항영향해소 " + result.winner.trafficResolveHours.toFixed(2) + "h)"
+      : "추천 불가(모든 계획 제외)";
+    if (result.winnerCarrier) {
+      carrier.innerHTML = PLAN_LABEL[result.winnerCarrier.id] + " (자체복구 " + result.winnerCarrier.selfRecoveryHours.toFixed(2)
+        + "h, 의사결정비용 " + result.winnerCarrier.costIndex.toFixed(2) + ")"
+        + '<div style="font-size:0.72rem; color:#596273; font-weight:400; margin-top:4px;">'
+        + "예인 취소료 미반영(가정) — 선사는 시간과 비용을 함께 본다.</div>";
+    } else {
+      carrier.textContent = "추천 불가(모든 계획 제외)";
+    }
+    diffBadge.innerHTML = result.viewpointsDiffer
+      ? '<span class="badge uncertain">관점에 따라 추천이 갈림 — 조율 필요</span>' : "";
+  }
+
   function renderWindBoatBanner(inputs, result) {
     var el = document.getElementById("windBoatBanner");
     if (result.emergency || inputs.currentWindSpeed <= inputs.config.windThreshold) {
@@ -346,6 +384,8 @@
       reasonLines: ["비상 상태라 계획 비교를 중단했습니다."] } : E.evaluate(inputs);
     renderPlanTable(result);
     renderRecommendation(result);
+    renderViewpoints(result);
+    document.getElementById("mannedRiskNote").style.display = inputs.mannedApproachRisk ? "" : "none";
     renderWindBoatBanner(inputs, result);
     drawMap("mapWindPfix", "legendWindPfix", "pFix", 0, 1, "currentWindSpeed", 0, 20, 40);
     drawMap("mapCostPfix", "legendCostPfix", "pFix", 0, 1, "tugToDroneCostRatio", 0, 10, 40);
