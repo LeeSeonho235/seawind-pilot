@@ -36,7 +36,7 @@ function baseInputs(overrides) {
   return Object.assign({
     emergency: false,
     partWeightKg: 2,
-    onboardRepairPossible: false,
+    onboardRepairPossible: true,
     droneApprovalZoneOk: true,
     tugAvailabilityKnown: true,
     pFix: 0.8,
@@ -92,6 +92,16 @@ test("4) 예인 가용성 미확인 -> 예인/병행 제외", () => {
   assert.equal(p.drone_tug.excluded, true);
   assert.equal(p.drone_first.excluded, false);
   assert.equal(p.boat_team.excluded, false);
+});
+
+test("4b) 선내 정비 불가 -> 드론/병행 제외(보트/예인 유지)", () => {
+  const result = engine.evaluate(baseInputs({ onboardRepairPossible: false }));
+  const p = plansById(result.plans);
+  assert.equal(p.drone_first.excluded, true);
+  assert.equal(p.drone_tug.excluded, true);
+  assert.match(p.drone_first.reason, /선내 정비 불가/);
+  assert.equal(p.boat_team.excluded, false);
+  assert.equal(p.tug.excluded, false);
 });
 
 test("5) 병행 계획: 겹치는 시간 비합산(max 규칙)", () => {

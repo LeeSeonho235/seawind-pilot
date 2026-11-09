@@ -176,10 +176,12 @@ function applyExclusions(inputs, plans) {
   var weightExceeded = inputs.partWeightKg > inputs.config.droneMaxPayloadKg;
   var zoneBlocked = !inputs.droneApprovalZoneOk;
   var tugUnknown = !inputs.tugAvailabilityKnown;
+  var noOnboardRepair = !inputs.onboardRepairPossible;
   plans.forEach(function (p) {
     var reasons = [];
     if ((p.id === "drone_first" || p.id === "drone_tug") && weightExceeded) reasons.push("부품 무게 초과");
     if ((p.id === "drone_first" || p.id === "drone_tug") && zoneBlocked) reasons.push("드론 승인구역 밖/접근 제한");
+    if ((p.id === "drone_first" || p.id === "drone_tug") && noOnboardRepair) reasons.push("선내 정비 불가");
     if ((p.id === "tug" || p.id === "drone_tug") && tugUnknown) reasons.push("예인 가용성 미확인");
     if (reasons.length) { p.excluded = true; p.reason = reasons.join("; "); }
   });
