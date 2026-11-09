@@ -52,7 +52,7 @@ def _setup_korean_font():
 _setup_korean_font()
 
 DATA_GLOB = "해양 데이터/등표/*_MI_*.csv"
-OUT_DIRS = {10: "out10", 12: "out12"}
+OUT_DIRS = {10: "out10_v2", 12: "out12_v2"}
 HOURS = [1, 2, 3, 4, 6]
 H_OUT_OF_RANGE = "검증 범위 밖(H=1,2,3,4,6시간만 지원) — 판단 보류"
 COL = "풍속(m/s)"
@@ -138,7 +138,8 @@ def compute_policy_table(out, drone, boat, late):
         "항상 통선": np.zeros(len(te), bool),
         "남은 시간 H만 보는 규칙(기후빈도≥P*)": te["p_clim"].to_numpy() >= pstar,
         "단일 예측값(풍속 예보)": te["fc_ws"].to_numpy() <= thr,
-        "현재값 유지(LR) 확률≥P*": te["p_persist"].to_numpy() >= pstar,
+        "현재값 유지(LR-a: 풍속·돌풍·H) 확률≥P*": te["p_lr_a"].to_numpy() >= pstar,
+        "현재값 유지(LR-b: 표준화 31특징) 확률≥P*": te["p_lr_b"].to_numpy() >= pstar,
         "확률 기반(P≥P*)": te["p_lgb"].to_numpy() >= pstar,
         "(참고) 정답 아는 경우": yte == 1,
     }
@@ -251,7 +252,7 @@ with tab1:
     data = load_features(float(thr_main))
     model = load_model(thr_main)
     if data is None or model is None:
-        st.error(f"데이터({DATA_GLOB}) 또는 out{thr_main}/model.joblib 을 찾을 수 없습니다.")
+        st.error(f"데이터({DATA_GLOB}) 또는 {OUT_DIRS[thr_main]}/model.joblib 을 찾을 수 없습니다.")
     else:
         df, valid, exc, F, cm, co = data["df"], data["valid"], data["exc"], data["F"], data["cm"], data["co"]
         n = len(df)
@@ -412,7 +413,7 @@ with tab3:
     thr_sim = st.selectbox("기준 풍속 임계값 (m/s)", [10, 12], index=0, key="thr_sim")
     model_sim = load_model(thr_sim)
     if model_sim is None:
-        st.error(f"out{thr_sim}/model.joblib 을 찾을 수 없습니다.")
+        st.error(f"{OUT_DIRS[thr_sim]}/model.joblib 을 찾을 수 없습니다.")
     else:
         c1, c2, c3 = st.columns(3)
         with c1:
