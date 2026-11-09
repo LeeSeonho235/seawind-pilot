@@ -435,3 +435,5 @@ droneFirstResolve)`와 `waitModel(inputs, droneTugResolve)`를 나란히 찍어�
 타지 않고(capHours=6, eWait=3h로 직접 고정한 설명용 근사) `planTug`/`planDroneTug`만 호출하므로
 이번 버그의 영향을 받지 않는다. 재확인 결과 경계는 그대로 **pSuccess≈0.1376(약 13.8%)**로
 동일하다(수정 전/후 변화 없음).
+
+- 2026-11-10: app.py(Streamlit 탐색 앱)를 v2 산출물 경로(out10_v2/out12_v2)로 통일. p_persist → p_lr_a/p_lr_b. 시연 엔진(vessel_support)은 변경 없음. (LR-b 정책비용은 app.py 13.441 vs policy.csv 13.443 — P*와 동일값 15행의 부동소수점 경계 차이)
