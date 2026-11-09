@@ -136,6 +136,17 @@ test("7) 보정 후에도 p_h 값이 [0,1] 범위를 벗어나지 않음(음수 
   });
 });
 
+test("9) sensitivityCheck: uncertain이면 flippedBy가 비어있지 않음", () => {
+  const inputs = baseInputs({ currentWindSpeed: 11, pFix: 0.6 });
+  const result = engine.evaluate(inputs);
+  if (result.uncertain) {
+    assert.ok(result.flippedBy.length > 0);
+    assert.ok(result.flippedBy.every((f) => typeof f.label === "string"));
+  } else {
+    assert.equal(result.flippedBy.length, 0);
+  }
+});
+
 test("8) 상황 프리셋 A(드론 승) != 프리셋 B(보트 승)", () => {
   const presetA = baseInputs({
     currentWindSpeed: 9, pFix: 0.95, droneTimeHours: 0.5, boatTimeHours: 5, tugToDroneCostRatio: 4,

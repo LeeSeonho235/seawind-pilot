@@ -64,6 +64,7 @@
 <h2>추천</h2>
 <div class="card">
   <div id="winnerTitle" style="font-size:1.05rem; font-weight:700; margin-bottom:6px;"></div>
+  <div id="uncertainBadge"></div>
   <ul id="reasonLines" style="margin:10px 0 0; padding-left: 20px; line-height:1.6;"></ul>
 </div>
 
@@ -184,13 +185,24 @@
 
   function renderRecommendation(result) {
     var title = document.getElementById("winnerTitle");
+    var badge = document.getElementById("uncertainBadge");
     var ul = document.getElementById("reasonLines");
     if (result.emergency) {
       title.textContent = "비상 대응";
+      badge.innerHTML = "";
       ul.innerHTML = "<li>비상 상태라 계획 비교를 중단했습니다.</li>";
       return;
     }
     title.textContent = result.winner ? PLAN_LABEL[result.winner.id] : "추천 불가(모든 계획 제외)";
+    if (result.uncertain) {
+      var flips = result.flippedBy.map(function (f) {
+        return f.label + (f.newWinnerId ? " → " + PLAN_LABEL[f.newWinnerId] : " → 추천 없음");
+      }).join(", ");
+      badge.innerHTML = '<span class="badge uncertain">결정 불확실성 높음</span> ' +
+        '<span style="font-size:0.78rem; color:#596273;">(' + flips + ')</span>';
+    } else {
+      badge.innerHTML = '<span class="badge ok">민감도 검사 통과</span>';
+    }
     ul.innerHTML = result.reasonLines.map(function (l) { return "<li>" + l + "</li>"; }).join("");
   }
 

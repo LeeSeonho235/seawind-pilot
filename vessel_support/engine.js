@@ -225,25 +225,37 @@ function buildAllPlans(inputs, wm) {
   ]);
 }
 
-/** 민감도: pFix/비용비율/현재풍속을 하나씩(±) 바꿔 추천이 바뀌는지 본다(교차조합 없음). */
-function sensitivityUncertain(inputs, baselineWinnerId) {
+/**
+ * 민감도: pFix/비용비율/현재풍속을 하나씩(±, 교차조합 없음) 바꿔 추천이 바뀌는지 본다.
+ * 어떤 변수·방향이 뒤집었는지(flippedBy)도 같이 돌려줘 화면에 구체적으로 보여줄 수 있게 한다.
+ */
+function sensitivityCheck(inputs, baselineWinnerId) {
   var s = inputs.config.sensitivity;
-  var variants = [];
-  [inputs.pFix - s.pFixDelta, inputs.pFix + s.pFixDelta].forEach(function (v) {
-    variants.push(Object.assign({}, inputs, { pFix: Math.min(1, Math.max(0, v)) }));
-  });
-  [inputs.tugToDroneCostRatio * (1 - s.costRatioPct), inputs.tugToDroneCostRatio * (1 + s.costRatioPct)]
-    .forEach(function (v) { variants.push(Object.assign({}, inputs, { tugToDroneCostRatio: Math.max(0, v) })); });
-  [inputs.currentWindSpeed - s.windDelta, inputs.currentWindSpeed + s.windDelta].forEach(function (v) {
-    variants.push(Object.assign({}, inputs, { currentWindSpeed: Math.max(0, v) }));
-  });
-  return variants.some(function (vi) {
-    if (vi.emergency) return false;
+  var variants = [
+    { label: "p_fix -" + s.pFixDelta, patch: { pFix: Math.max(0, inputs.pFix - s.pFixDelta) } },
+    { label: "p_fix +" + s.pFixDelta, patch: { pFix: Math.min(1, inputs.pFix + s.pFixDelta) } },
+    { label: "비용비율 -" + Math.round(s.costRatioPct * 100) + "%",
+      patch: { tugToDroneCostRatio: Math.max(0, inputs.tugToDroneCostRatio * (1 - s.costRatioPct)) } },
+    { label: "비용비율 +" + Math.round(s.costRatioPct * 100) + "%",
+      patch: { tugToDroneCostRatio: inputs.tugToDroneCostRatio * (1 + s.costRatioPct) } },
+    { label: "현재풍속 -" + s.windDelta + "m/s", patch: { currentWindSpeed: Math.max(0, inputs.currentWindSpeed - s.windDelta) } },
+    { label: "현재풍속 +" + s.windDelta + "m/s", patch: { currentWindSpeed: inputs.currentWindSpeed + s.windDelta } },
+  ];
+  var flippedBy = [];
+  variants.forEach(function (v) {
+    var vi = Object.assign({}, inputs, v.patch);
+    if (vi.emergency) return;
     var wm2 = waitModel(vi);
     var plans2 = buildAllPlans(vi, wm2);
     var w2 = recommend(plans2);
-    return !w2 || w2.id !== baselineWinnerId;
+    if (!w2 || w2.id !== baselineWinnerId) flippedBy.push({ label: v.label, newWinnerId: w2 ? w2.id : null });
   });
+  return { uncertain: flippedBy.length > 0, flippedBy: flippedBy };
+}
+
+/** 하위호환용: uncertain 여부만 필요할 때. */
+function sensitivityUncertain(inputs, baselineWinnerId) {
+  return sensitivityCheck(inputs, baselineWinnerId).uncertain;
 }
 
 /** 메인 엔트리. */
@@ -255,9 +267,10 @@ function evaluate(inputs) {
   var wm = waitModel(inputs);
   var plans = buildAllPlans(inputs, wm);
   var winner = recommend(plans);
-  var uncertain = winner ? sensitivityUncertain(inputs, winner.id) : false;
-  return { emergency: false, plans: plans, winner: winner, uncertain: uncertain,
-           reasonLines: buildReasonLines(plans, winner, uncertain), waitModel: wm };
+  var sensitivity = winner ? sensitivityCheck(inputs, winner.id) : { uncertain: false, flippedBy: [] };
+  return { emergency: false, plans: plans, winner: winner, uncertain: sensitivity.uncertain,
+           flippedBy: sensitivity.flippedBy,
+           reasonLines: buildReasonLines(plans, winner, sensitivity.uncertain), waitModel: wm };
 }
 
 var EXPORTS = {
@@ -265,7 +278,7 @@ var EXPORTS = {
   pOpenAt: pOpenAt, expectedWaitGivenSuccess: expectedWaitGivenSuccess, waitModel: waitModel,
   planDroneFirst: planDroneFirst, planBoatTeam: planBoatTeam, planTug: planTug, planDroneTug: planDroneTug,
   buildAllPlans: buildAllPlans, recommend: recommend, sensitivityUncertain: sensitivityUncertain,
-  evaluate: evaluate,
+  sensitivityCheck: sensitivityCheck, evaluate: evaluate,
 };
 
 if (typeof module !== "undefined" && module.exports) {
