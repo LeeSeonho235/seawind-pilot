@@ -68,6 +68,12 @@
   <ul id="reasonLines" style="margin:10px 0 0; padding-left: 20px; line-height:1.6;"></ul>
 </div>
 
+<h2>경계 지도: p_fix × 현재 풍속</h2>
+<p style="font-size:0.8rem; color:#596273;">다른 슬라이더 값은 현재 입력을 그대로 쓰고, p_fix(가로)와 현재 풍속(세로)만
+바꿔가며 어떤 계획이 추천되는지 칸마다 색으로 보여준다. 검은 점은 지금 입력한 값의 위치.</p>
+<canvas id="mapWindPfix" width="440" height="440"></canvas>
+<div class="legend" id="legendWindPfix"></div>
+
 <footer>
   모의 관제 정보와 운영자 입력 사용, 실제 관제망 연결 아님.<br>
   기상 확률: 기상청 오륙도 등표(984) 1분 자료로 학습한 기존 모델의 2024 테스트 기간 예측 요약, 나머지는 가정값입니다.
@@ -206,12 +212,46 @@
     ul.innerHTML = result.reasonLines.map(function (l) { return "<li>" + l + "</li>"; }).join("");
   }
 
+  // ---------- 경계 지도 ----------
+  function drawMap(canvasId, legendId, xKey, xMin, xMax, yKey, yMin, yMax, steps) {
+    var canvas = document.getElementById(canvasId);
+    var ctx = canvas.getContext("2d");
+    var w = canvas.width, h = canvas.height;
+    var cellW = w / steps, cellH = h / steps;
+    var seen = {};
+    for (var ix = 0; ix < steps; ix++) {
+      for (var iy = 0; iy < steps; iy++) {
+        var xVal = xMin + (ix + 0.5) / steps * (xMax - xMin);
+        var yVal = yMin + (iy + 0.5) / steps * (yMax - yMin);
+        var inputs = buildInputs();
+        inputs[xKey] = xVal; inputs[yKey] = yVal;
+        var res = inputs.emergency ? null : E.evaluate(inputs);
+        var winner = res && res.winner ? res.winner.id : null;
+        ctx.fillStyle = winner ? PLAN_COLOR[winner] : "#ffffff";
+        if (winner) seen[winner] = true;
+        // y값이 작을수록(풍속/비용비율 낮음) 캔버스 아래쪽에 오도록 뒤집어 그린다.
+        ctx.fillRect(ix * cellW, h - (iy + 1) * cellH, cellW, cellH);
+      }
+    }
+    var cur = buildInputs();
+    var cx = (cur[xKey] - xMin) / (xMax - xMin) * w;
+    var cy = h - (cur[yKey] - yMin) / (yMax - yMin) * h;
+    ctx.fillStyle = "#000"; ctx.beginPath(); ctx.arc(cx, cy, 5, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = "#fff"; ctx.lineWidth = 1.5; ctx.stroke();
+
+    var legend = document.getElementById(legendId);
+    legend.innerHTML = Object.keys(seen).map(function (id) {
+      return '<span><span class="sw" style="background:' + PLAN_COLOR[id] + '"></span>' + PLAN_LABEL[id] + '</span>';
+    }).join("");
+  }
+
   function render() {
     var inputs = buildInputs();
     var result = inputs.emergency ? { emergency: true, plans: [], winner: null, uncertain: false,
       reasonLines: ["비상 상태라 계획 비교를 중단했습니다."] } : E.evaluate(inputs);
     renderPlanTable(result);
     renderRecommendation(result);
+    drawMap("mapWindPfix", "legendWindPfix", "pFix", 0, 1, "currentWindSpeed", 0, 20, 40);
   }
 
   render();
