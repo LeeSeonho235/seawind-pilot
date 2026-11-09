@@ -267,14 +267,30 @@
       ul.innerHTML = "<li>비상 상태라 계획 비교를 중단했습니다.</li>";
       return;
     }
-    title.textContent = result.winner ? PLAN_LABEL[result.winner.id] : "추천 불가(모든 계획 제외)";
+    title.textContent = !result.winner ? "추천 불가(모든 계획 제외)"
+      : result.winner.noFallback
+        ? PLAN_LABEL[result.winner.id] + " — 유일 후보(성공 확률 " + Math.round(result.winner.successProb * 100) + "%)"
+        : PLAN_LABEL[result.winner.id];
     // 대기 한도는 승자 계획 자신의 최적화 결과만 보여준다(드론 우선과 병행은 각자 다른 한도를
     // 고를 수 있다 — 승자가 보트/예인이면 대기 한도 자체가 없다).
     var wm = result.waitModels && (result.winner.id === "drone_first" || result.winner.id === "drone_tug")
       ? result.waitModels[result.winner.id] : null;
     var droneLabelPrefix = result.winner && result.winner.id === "drone_tug" ? "병행 계획의 드론 쪽 " : "";
     var capText = "";
-    if (result.winner && (result.winner.id === "boat_team" || result.winner.id === "tug")) {
+    if (result.winner && result.winner.noFallback) {
+      // 유인 접근 위험 ON: 대체 수단(보트/예인)이 없어 "최적화"가 아니라 허용 최대 대기를
+      // 그대로 쓴다. 개장확률(비행창)과 성공확률(p_fix 포함)을 구분해 보여준다.
+      if (wm && wm.droneImmediate) {
+        capText = "현재 풍속이 기준 이하라 대기 없이 즉시 출발(단순화 가정).";
+      } else if (wm && wm.optimalCapHours > 0) {
+        capText = "대체 수단 없음 — 허용 최대 대기 한도 " + wm.optimalCapHours + "시간 그대로 사용. 그 안에 비행창이 열릴 확률(개장확률) "
+          + (wm.pSuccess * 100).toFixed(0) + "%, p_fix까지 반영한 성공확률 "
+          + Math.round(result.winner.successProb * 100) + "%(오륙도 모델 예측 요약)"
+          + (wm.interpolated ? " — 보간 추정값(0.5h는 p_h 격자점이 아니라 0h~1h 선형보간)" : "");
+      } else {
+        capText = "허용 최대 대기가 너무 짧아 대기 후보가 없음(대체 수단 없음 — 운영자 판단 필요).";
+      }
+    } else if (result.winner && (result.winner.id === "boat_team" || result.winner.id === "tug")) {
       capText = "대기 없음(" + PLAN_LABEL[result.winner.id] + "은 드론의 비행창 대기와 무관).";
     } else if (wm && wm.droneImmediate) {
       capText = "현재 풍속이 기준 이하라 대기 없이 즉시 출발(단순화 가정).";
@@ -310,14 +326,20 @@
     var carrier = document.getElementById("viewpointCarrier");
     var diffBadge = document.getElementById("viewpointDiffBadge");
     if (result.emergency) { control.textContent = "-"; carrier.textContent = "-"; diffBadge.innerHTML = ""; return; }
-    control.textContent = result.winner
+    var noFallbackNote = result.winner && result.winner.noFallback
+      ? '<div style="font-size:0.72rem; color:#596273; font-weight:400; margin-top:4px;">'
+        + "유인 접근 위험으로 대체 수단이 없어 유일 후보 — 아래 값은 기대값이 아니라 성공 시 시간 기준"
+        + "(성공 확률 " + Math.round(result.winner.successProb * 100) + "%).</div>"
+      : "";
+    control.textContent = ""; // innerHTML로 교체
+    control.innerHTML = (result.winner
       ? PLAN_LABEL[result.winner.id] + " (통항영향해소 " + result.winner.trafficResolveHours.toFixed(2) + "h)"
-      : "추천 불가(모든 계획 제외)";
+      : "추천 불가(모든 계획 제외)") + noFallbackNote;
     if (result.winnerCarrier) {
       carrier.innerHTML = PLAN_LABEL[result.winnerCarrier.id] + " (자체복구 " + result.winnerCarrier.selfRecoveryHours.toFixed(2)
         + "h, 의사결정비용 " + result.winnerCarrier.costIndex.toFixed(2) + ")"
         + '<div style="font-size:0.72rem; color:#596273; font-weight:400; margin-top:4px;">'
-        + "예인 취소료 미반영(가정) — 선사는 시간과 비용을 함께 본다.</div>";
+        + "예인 취소료 미반영(가정) — 선사는 시간과 비용을 함께 본다.</div>" + noFallbackNote;
     } else {
       carrier.textContent = "추천 불가(모든 계획 제외)";
     }

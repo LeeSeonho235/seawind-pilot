@@ -291,7 +291,7 @@ test("13) 관점별 승자: 관제(통항영향해소 최소) vs 선사(자체�
   assert.ok(Math.abs(nearC.winnerCarrier.selfRecoveryHours - 1.80) < 0.01);
 });
 
-test("14) 유인 접근 위험 ON -> 보트·예인·병행 3개 제외(드론 우선은 유지)", () => {
+test("14) 유인 접근 위험 ON -> 보트·예인·병행 3개 제외(드론 우선은 유지, 대체 수단 없는 버전)", () => {
   const result = evaluateReal(PRESET_C_REAL, { mannedApproachRisk: true });
   const p = plansById(result.plans);
   assert.equal(p.boat_team.excluded, true);
@@ -301,9 +301,30 @@ test("14) 유인 접근 위험 ON -> 보트·예인·병행 3개 제외(드론 �
   assert.equal(p.drone_tug.excluded, true);
   assert.match(p.drone_tug.reason, /유인 접근 위험/);
   assert.equal(p.drone_first.excluded, false);
-  // 남는 계획이 드론 우선뿐일 때도 통항영향해소=자체복구=드론 수리 완료 시각(기존 식 그대로).
+  // 대체 수단(보트) 없는 버전이 쓰였는지: noFallback 플래그 + 성공 시 시간만(기대값 혼합 아님).
   assert.equal(result.winner.id, "drone_first");
+  assert.equal(p.drone_first.noFallback, true);
   assert.equal(result.winner.trafficResolveHours, result.winner.selfRecoveryHours);
+  assert.ok(result.winner.successProb > 0 && result.winner.successProb < 1);
+  assert.ok(Math.abs(result.winner.successProb - result.winner.pOpenSuccess * PRESET_C_REAL.pFix) < 1e-9);
+  // 버그 수정 확인: 더 이상 보트 시간(8h)이 섞인 값(예: 과거 버그의 6.67h)이 아니다.
+  assert.notEqual(Math.round(result.winner.selfRecoveryHours * 100), 667);
+  assert.ok(result.reasonLines.some((l) => l.includes("성공 확률")));
+  assert.ok(result.reasonLines.some((l) => l.includes("대체 수단 없음")));
+});
+
+test("17) 유인 접근 위험 ON: 보트 시간을 4h/20h로 바꿔도 드론 우선 출력(대기 한도/성공 시간/성공 확률)이 동일", () => {
+  const r4 = evaluateReal(PRESET_C_REAL, { mannedApproachRisk: true, boatTimeHours: 4 });
+  const r20 = evaluateReal(PRESET_C_REAL, { mannedApproachRisk: true, boatTimeHours: 20 });
+  const r8 = evaluateReal(PRESET_C_REAL, { mannedApproachRisk: true }); // 프리셋 C 원래 값(8h)
+  [r4, r20, r8].forEach((r) => assert.equal(r.winner.id, "drone_first"));
+  assert.equal(r4.winner.capHours, r8.winner.capHours);
+  assert.equal(r20.winner.capHours, r8.winner.capHours);
+  assert.equal(r4.winner.selfRecoveryHours, r8.winner.selfRecoveryHours);
+  assert.equal(r20.winner.selfRecoveryHours, r8.winner.selfRecoveryHours);
+  assert.equal(r4.winner.successProb, r8.winner.successProb);
+  assert.equal(r20.winner.successProb, r8.winner.successProb);
+  assert.equal(r4.winner.pOpenSuccess, r8.winner.pOpenSuccess);
 });
 
 test("15) 유인 접근 위험 ON + 드론 승인구역 밖 -> 후보 0개, 비교 중단 + 운영자 판단 필요", () => {

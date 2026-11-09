@@ -187,6 +187,45 @@ function waitModel(inputs, resolveFn) {
 }
 
 /**
+ * 유인 접근 위험 ON일 때 드론 우선의 대기 한도. 대체 수단(보트/예인)이 없으므로 "이 한도 안에
+ * 못 열리면 실패 시 자체복구가 더 길어진다"는 손익 비교 자체가 성립하지 않는다(실패해도 갈 곳이
+ * 없다) — 그래서 findOptimalWaitCap처럼 resolveFn으로 최적화하지 않고, 기다릴수록 성공확률만
+ * 오르고 내려갈 일이 없다는 점만 써서 허용 최대 대기(hMaxHours) 이하 최대 후보를 그대로 쓴다.
+ */
+function findMaxWaitCap(inputs) {
+  var row = findPhRow(inputs.phTable, inputs.currentWindSpeed);
+  var points = pOpenPoints(row);
+  var candidates = inputs.config.waitCapCandidates.filter(function (h) {
+    return h > 0 && h <= inputs.hMaxHours;
+  });
+  if (!candidates.length) {
+    return { capHours: 0, pSuccess: 0, eWait: null, interpolated: false, row: row,
+             note: "허용 최대 대기가 최소 후보(0.5h)보다 작아 대기 불가(대체 수단 없음 - 운영자 판단 필요)" };
+  }
+  var capHours = Math.max.apply(null, candidates);
+  var pSuccess = pOpenAt(points, capHours, capHours);
+  var eWait = expectedWaitGivenSuccess(points, capHours, pSuccess);
+  return { capHours: capHours, pSuccess: pSuccess, eWait: eWait, interpolated: capHours === 0.5, row: row };
+}
+
+/** waitModel()의 유인 접근 위험 전용 버전(findMaxWaitCap 사용). 반환 모양은 waitModel()과 같다. */
+function waitModelNoFallback(inputs) {
+  var windThreshold = inputs.config.windThreshold;
+  if (inputs.currentWindSpeed <= windThreshold) {
+    return { droneImmediate: true, pSuccess: 1, eWait: 0, optimalCapHours: 0, interpolated: false,
+             note: "단순화: 돌풍·30분 지속 조건을 무시하고 기준(" + windThreshold + "m/s) 이하면 즉시 출발 가능으로 가정" };
+  }
+  var opt = findMaxWaitCap(inputs);
+  return { droneImmediate: false, pSuccess: opt.pSuccess, eWait: opt.eWait,
+           optimalCapHours: opt.capHours, interpolated: opt.interpolated, phRow: opt.row, note: opt.note };
+}
+
+/** mannedApproachRisk(유인 접근 위험) 여부에 따라 드론 우선이 쓸 대기 모델을 고른다. */
+function waitModelForDroneFirst(inputs) {
+  return inputs.mannedApproachRisk ? waitModelNoFallback(inputs) : waitModel(inputs, droneFirstResolve);
+}
+
+/**
  * 계획1: 드론 우선(즉시 또는 대기 후). 보트는 선박을 옮기지 않으므로 통항영향해소=자체복구
  * (수리 완료 시각)이다. 드론이 실패해 보트로 전환하는 분기도 보트 자체복구 시각까지를 해소로 본다.
  */
@@ -206,6 +245,29 @@ function planDroneFirst(inputs, wm) {
   ];
   return summarizePlan("drone_first", "드론 우선(즉시 또는 대기 후)", branches,
     branches[0].prob, 1 + inputs.config.boatCostRatio);
+}
+
+/**
+ * 계획1의 유인 접근 위험 전용 버전: 실패 시 갈 수 있는 대체 수단(보트/예인)이 없으므로 기대값에
+ * 실패 분기를 섞지 않는다 — selfRecoveryHours/trafficResolveHours는 "성공했을 때"의 시간만
+ * 담고, 성공확률(successProb = 개장확률 pOpenSuccess × p_fix)과 실패확률을 별도 필드로 둔다.
+ * boatTimeHours/예인 관련 값은 전혀 쓰지 않는다(보트 시간을 바꿔도 이 계획의 출력은 불변해야
+ * 한다 - 테스트 참고).
+ */
+function planDroneFirstNoFallback(inputs, wm) {
+  var eWait = wm.eWait || 0;
+  var pOpenSuccess = wm.pSuccess;
+  var pFix = inputs.pFix;
+  var capHours = wm.droneImmediate ? 0 : wm.optimalCapHours;
+  var successTime = eWait + inputs.droneTimeHours;
+  var successProb = pOpenSuccess * pFix;
+  return {
+    id: "drone_first", label: "드론 우선(즉시 또는 대기 후)", excluded: false, reason: null,
+    noFallback: true, capHours: capHours, pOpenSuccess: pOpenSuccess,
+    successProb: successProb, failureProb: 1 - successProb,
+    selfRecoveryHours: successTime, trafficResolveHours: successTime,
+    costIndex: 1, probCheckSum: 1,
+  };
 }
 
 /**
@@ -337,6 +399,22 @@ function buildReasonLines(plans, winner, uncertain, tolerancePct) {
     return ["남는 후보가 0개라 계획 비교를 중단했습니다 — 운영자 판단 필요.",
       "제외: " + plans.map(function (p) { return p.label + "(" + p.reason + ")"; }).join(", ")];
   }
+  var excluded = plans.filter(function (p) { return p.excluded; });
+  // 유인 접근 위험 ON -> 대체 수단 없는 드론 우선이 유일한 후보. 기대값(성공+실패 혼합)이 아니라
+  // "성공 시 시간"과 "성공 확률"을 따로 보여주고, 실패 분기는 대체 수단이 없다고 명시한다.
+  if (winner.noFallback) {
+    var lines0 = [];
+    lines0.push("추천: " + winner.label + " — 유인 접근 위험으로 유일 후보"
+      + "(성공 확률 " + Math.round(winner.successProb * 100) + "%)");
+    lines0.push("성공 시(개장확률 " + Math.round(winner.pOpenSuccess * 100) + "% × p_fix 기준) 해소=복구 "
+      + winner.selfRecoveryHours.toFixed(2) + "h");
+    lines0.push("실패 시(확률 " + Math.round(winner.failureProb * 100)
+      + "%) 유인 접근 위험으로 보트·예인 등 대체 수단 없음 — 운영자 판단 필요.");
+    if (excluded.length) {
+      lines0.push("제외: " + excluded.map(function (p) { return p.label + "(" + p.reason + ")"; }).join(", "));
+    }
+    return lines0;
+  }
   var tol = typeof tolerancePct === "number" ? tolerancePct : 0.05;
   var lines = [];
   lines.push("추천: " + winner.label + " (통항영향해소 " + winner.trafficResolveHours.toFixed(2)
@@ -344,7 +422,6 @@ function buildReasonLines(plans, winner, uncertain, tolerancePct) {
       ? ", 동률권(허용오차 " + Math.round(tol * 100) + "%) 중 비용지수(" + winner.costIndex.toFixed(2) + ") 최소" : "") + ")");
   lines.push("자체복구 " + winner.selfRecoveryHours.toFixed(2) + "h, 통항영향해소 "
     + winner.trafficResolveHours.toFixed(2) + "h, 의사결정비용(상대지수) " + winner.costIndex.toFixed(2) + "(드론 출동=1 기준)");
-  var excluded = plans.filter(function (p) { return p.excluded; });
   if (excluded.length) {
     lines.push("제외: " + excluded.map(function (p) { return p.label + "(" + p.reason + ")"; }).join(", "));
   }
@@ -357,12 +434,17 @@ function buildReasonLines(plans, winner, uncertain, tolerancePct) {
 
 /**
  * 네 계획을 전부 만든다. wmDroneFirst/wmDroneTug는 각자 자기 자신의 대기한도 최적화 결과여야
- * 한다(evaluate()/sensitivityCheck() 모두 waitModel()을 resolveFn별로 따로 호출해 넘긴다) —
- * 한쪽 wm을 다른 쪽에 재사용하면 안 된다(바로 이번에 고친 버그).
+ * 한다(evaluate()/sensitivityCheck() 모두 waitModelForDroneFirst()/waitModel()을 따로 호출해
+ * 넘긴다) — 한쪽 wm을 다른 쪽에 재사용하면 안 된다. mannedApproachRisk(유인 접근 위험) ON이면
+ * 드론 우선도 대체 수단(보트) 없는 버전(planDroneFirstNoFallback)을 쓴다 — wmDroneFirst는
+ * 호출자가 waitModelForDroneFirst()로 같은 조건에 맞춰 미리 계산해 넘겨야 한다.
  */
 function buildAllPlans(inputs, wmDroneFirst, wmDroneTug) {
+  var droneFirstPlan = inputs.mannedApproachRisk
+    ? planDroneFirstNoFallback(inputs, wmDroneFirst)
+    : planDroneFirst(inputs, wmDroneFirst);
   return applyExclusions(inputs, [
-    planDroneFirst(inputs, wmDroneFirst),
+    droneFirstPlan,
     planBoatTeam(inputs),
     planTug(inputs),
     planDroneTug(inputs, wmDroneTug),
@@ -392,7 +474,7 @@ function sensitivityCheck(inputs, baselineWinnerId) {
   variants.forEach(function (v) {
     var vi = Object.assign({}, inputs, v.patch);
     if (vi.emergency) return;
-    var wmDroneFirst2 = waitModel(vi, droneFirstResolve);
+    var wmDroneFirst2 = waitModelForDroneFirst(vi);
     var wmDroneTug2 = waitModel(vi, droneTugResolve);
     var plans2 = buildAllPlans(vi, wmDroneFirst2, wmDroneTug2);
     var w2 = recommend(plans2, tol);
@@ -421,7 +503,7 @@ function evaluate(inputs) {
              uncertain: false, reasonLines: buildReasonLines([], null, false) };
   }
   var tol = inputs.config.recommendTolerancePct;
-  var wmDroneFirst = waitModel(inputs, droneFirstResolve);
+  var wmDroneFirst = waitModelForDroneFirst(inputs);
   var wmDroneTug = waitModel(inputs, droneTugResolve);
   var plans = buildAllPlans(inputs, wmDroneFirst, wmDroneTug);
   var winner = recommend(plans, tol);
@@ -442,6 +524,8 @@ var EXPORTS = {
   droneTugResolve: droneTugResolve, tugResolveHours: tugResolveHours,
   requiredPSuccessForDroneWin: requiredPSuccessForDroneWin,
   planDroneFirst: planDroneFirst, planBoatTeam: planBoatTeam, planTug: planTug, planDroneTug: planDroneTug,
+  planDroneFirstNoFallback: planDroneFirstNoFallback, findMaxWaitCap: findMaxWaitCap,
+  waitModelNoFallback: waitModelNoFallback, waitModelForDroneFirst: waitModelForDroneFirst,
   buildAllPlans: buildAllPlans, recommend: recommend, sensitivityUncertain: sensitivityUncertain,
   sensitivityCheck: sensitivityCheck, evaluate: evaluate,
 };
