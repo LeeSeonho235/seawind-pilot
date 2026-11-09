@@ -273,7 +273,7 @@
         : PLAN_LABEL[result.winner.id];
     // 대기 한도는 승자 계획 자신의 최적화 결과만 보여준다(드론 우선과 병행은 각자 다른 한도를
     // 고를 수 있다 — 승자가 보트/예인이면 대기 한도 자체가 없다).
-    var wm = result.waitModels && (result.winner.id === "drone_first" || result.winner.id === "drone_tug")
+    var wm = result.waitModels && result.winner && (result.winner.id === "drone_first" || result.winner.id === "drone_tug")
       ? result.waitModels[result.winner.id] : null;
     var droneLabelPrefix = result.winner && result.winner.id === "drone_tug" ? "병행 계획의 드론 쪽 " : "";
     var capText = "";
