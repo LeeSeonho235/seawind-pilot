@@ -71,18 +71,59 @@ function expectedWaitGivenSuccess(points, hMaxHours, pSuccess) {
   return numerator / pSuccess;
 }
 
-/** 입력에서 현재 풍속/H_max 기준 pSuccess, EWait, droneImmediate 여부를 계산한다. */
+/**
+ * 드론 "실패"(= 그 대기 한도 안에 못 열림) 분기의 기대 통항영향해소시간을 계산한다.
+ * findOptimalWaitCap()이 후보별로 비교할 때, planDroneFirst()가 실제 계획을 만들 때
+ * 둘 다 이 식을 쓴다(식이 둘로 갈라지지 않게).
+ */
+function droneFirstResolve(inputs, pSuccess, eWait, capHours, pFix) {
+  var droneRecoverSuccess = (eWait || 0) + inputs.droneTimeHours;
+  return pSuccess * pFix * droneRecoverSuccess
+    + pSuccess * (1 - pFix) * (droneRecoverSuccess + inputs.boatTimeHours)
+    + (1 - pSuccess) * (capHours + inputs.boatTimeHours);
+}
+
+/**
+ * 대기 한도 최적화: config.waitCapCandidates(사전 고정, 0h 제외 — 0h는 "바로 보트"와 같아
+ * 후보에 안 넣는다) 중 "허용 최대 대기"(inputs.hMaxHours) 이하인 것만 보고, 드론 우선 계획의
+ * 기대 통항영향해소가 최소인 한도를 고른다(동률이면 짧은 쪽). 0.5h는 p_h 조회표의 실제 격자점
+ * (H=1,2,3,4,6)이 아니라 (0,0)과 H=1 사이의 선형보간 추정값이다(그 구간만, 격자점은 보간 없음).
+ */
+function findOptimalWaitCap(inputs) {
+  var row = findPhRow(inputs.phTable, inputs.currentWindSpeed);
+  var points = pOpenPoints(row);
+  var candidates = inputs.config.waitCapCandidates.filter(function (h) {
+    return h > 0 && h <= inputs.hMaxHours;
+  });
+  if (!candidates.length) {
+    // 허용 최대 대기가 가장 작은 후보(0.5h)보다도 작으면 대기 자체가 불가능 -> 보트와 동일.
+    return { capHours: 0, pSuccess: 0, eWait: null, interpolated: false, row: row,
+             note: "허용 최대 대기가 최소 후보(0.5h)보다 작아 대기 불가(= 즉시 보트와 동일)" };
+  }
+  var best = null;
+  candidates.forEach(function (h) {
+    var pSuccess = pOpenAt(points, h, h);
+    var eWait = expectedWaitGivenSuccess(points, h, pSuccess);
+    var resolve = droneFirstResolve(inputs, pSuccess, eWait, h, inputs.pFix);
+    if (!best || resolve < best.resolve - 1e-9
+        || (Math.abs(resolve - best.resolve) < 1e-9 && h < best.capHours)) {
+      best = { capHours: h, pSuccess: pSuccess, eWait: eWait, resolve: resolve };
+    }
+  });
+  return { capHours: best.capHours, pSuccess: best.pSuccess, eWait: best.eWait,
+           interpolated: best.capHours === 0.5, row: row };
+}
+
+/** 입력에서 현재 풍속/허용 최대 대기 기준 pSuccess, EWait, 최적 대기한도를 계산한다. */
 function waitModel(inputs) {
   var windThreshold = inputs.config.windThreshold;
   if (inputs.currentWindSpeed <= windThreshold) {
-    return { droneImmediate: true, pSuccess: 1, eWait: 0,
+    return { droneImmediate: true, pSuccess: 1, eWait: 0, optimalCapHours: 0, interpolated: false,
              note: "단순화: 돌풍·30분 지속 조건을 무시하고 기준(" + windThreshold + "m/s) 이하면 즉시 출발 가능으로 가정" };
   }
-  var row = findPhRow(inputs.phTable, inputs.currentWindSpeed);
-  var points = pOpenPoints(row);
-  var pSuccess = pOpenAt(points, inputs.hMaxHours, inputs.hMaxHours);
-  var eWait = expectedWaitGivenSuccess(points, inputs.hMaxHours, pSuccess);
-  return { droneImmediate: false, pSuccess: pSuccess, eWait: eWait, phRow: row };
+  var opt = findOptimalWaitCap(inputs);
+  return { droneImmediate: false, pSuccess: opt.pSuccess, eWait: opt.eWait,
+           optimalCapHours: opt.capHours, interpolated: opt.interpolated, phRow: opt.row, note: opt.note };
 }
 
 /**
@@ -93,13 +134,15 @@ function planDroneFirst(inputs, wm) {
   var eWait = wm.eWait || 0;
   var pSuccess = wm.pSuccess;
   var pFix = inputs.pFix;
+  // droneImmediate면 대기 자체가 없으니 capHours=0(실패분기 prob도 1-pSuccess=0이라 안 쓰임).
+  var capHours = wm.droneImmediate ? 0 : wm.optimalCapHours;
   var droneRecoverSuccess = eWait + inputs.droneTimeHours;
   var branches = [
     { prob: pSuccess * pFix, recover: droneRecoverSuccess, resolve: droneRecoverSuccess },
     { prob: pSuccess * (1 - pFix),
       recover: droneRecoverSuccess + inputs.boatTimeHours, resolve: droneRecoverSuccess + inputs.boatTimeHours },
     { prob: 1 - pSuccess,
-      recover: inputs.hMaxHours + inputs.boatTimeHours, resolve: inputs.hMaxHours + inputs.boatTimeHours },
+      recover: capHours + inputs.boatTimeHours, resolve: capHours + inputs.boatTimeHours },
   ];
   return summarizePlan("drone_first", "드론 우선(즉시 또는 대기 후)", branches,
     branches[0].prob, 1 + inputs.config.boatCostRatio);
@@ -293,6 +336,7 @@ function evaluate(inputs) {
 var EXPORTS = {
   HOURS: HOURS, findPhRow: findPhRow, pOpenPoints: pOpenPoints, interpLinear: interpLinear,
   pOpenAt: pOpenAt, expectedWaitGivenSuccess: expectedWaitGivenSuccess, waitModel: waitModel,
+  findOptimalWaitCap: findOptimalWaitCap, droneFirstResolve: droneFirstResolve,
   planDroneFirst: planDroneFirst, planBoatTeam: planBoatTeam, planTug: planTug, planDroneTug: planDroneTug,
   buildAllPlans: buildAllPlans, recommend: recommend, sensitivityUncertain: sensitivityUncertain,
   sensitivityCheck: sensitivityCheck, evaluate: evaluate,

@@ -29,6 +29,7 @@ const BASE_CONFIG = {
   tugConnectFraction: 0.5,
   pBoatSuccess: 1.0,
   windThreshold: 10,
+  waitCapCandidates: [0.5, 1, 2, 3, 4, 6],
   recommendTolerancePct: 0.05,
   sensitivity: { pFixDelta: 0.1, costRatioPct: 0.5, windDelta: 2 },
 };
@@ -130,19 +131,39 @@ test("5) 병행 계획: 예인은 드론과 무관하게 처음부터 병행(겹
   assert.equal(planC.trafficResolveHours, 6.5);
 });
 
-test("6) H_max 보간 경계: 그리드 중간값 보간 + 초과 시 대체수단 비중 증가", () => {
+test("6) 구간선형보간 + 대기 한도 최적화(후보 중 최소 해소, 허용 최대 대기 이하만, 0h 없음)", () => {
   const row = FIXTURE_TABLE.rows[0]; // [10,12), H2=0.4, H3=0.5
   const points = engine.pOpenPoints(row);
   const pAt2_5 = engine.interpLinear(points, 2.5);
   assert.ok(Math.abs(pAt2_5 - 0.45) < 1e-9, `expected 0.45 got ${pAt2_5}`);
 
-  // H_max=1을 [12,14) 행(H1=0.05)에 적용 -> pSuccess=0.05로 매우 작아 '못 열림' 분기가 지배적.
-  const inputs = baseInputs({ currentWindSpeed: 13, hMaxHours: 1, boatTimeHours: 4, droneTimeHours: 1 });
-  const wm = engine.waitModel(inputs);
-  assert.ok(wm.pSuccess <= 0.05 + 1e-9);
-  const plan = engine.planDroneFirst(inputs, wm);
-  // '못 열림' 분기(prob~0.95)가 지배적이므로 자체복구시간은 hMaxHours+boatTimeHours(=5)에 가까워야 함.
-  assert.ok(Math.abs(plan.selfRecoveryHours - (inputs.hMaxHours + inputs.boatTimeHours)) < 0.5);
+  // (a) 허용 최대 대기=2 -> 후보 {0.5,1,2}만 평가해야 하고, 그중 기대 해소가 최소인 것을 고른다.
+  const inputsA = baseInputs({ currentWindSpeed: 11, hMaxHours: 2, droneTimeHours: 1, boatTimeHours: 4 });
+  const optA = engine.findOptimalWaitCap(inputsA);
+  assert.ok([0.5, 1, 2].includes(optA.capHours), `candidate ${optA.capHours} out of allowed range`);
+  const resolves = [0.5, 1, 2].map((h) => {
+    const pSuccess = engine.pOpenAt(points, h, h);
+    const eWait = engine.expectedWaitGivenSuccess(points, h, pSuccess);
+    return { h, resolve: engine.droneFirstResolve(inputsA, pSuccess, eWait, h, inputsA.pFix) };
+  });
+  const minResolve = Math.min(...resolves.map((r) => r.resolve));
+  const expectedBest = resolves.find((r) => Math.abs(r.resolve - minResolve) < 1e-9).h;
+  assert.equal(optA.capHours, expectedBest);
+
+  // (b) 허용 최대 대기를 낮추면(=1) 후보 2,3,4,6은 절대 선택되지 않는다.
+  const inputsB = baseInputs({ currentWindSpeed: 11, hMaxHours: 1 });
+  const optB = engine.findOptimalWaitCap(inputsB);
+  assert.ok([0.5, 1].includes(optB.capHours));
+
+  // (c) 0h는 후보 자체에 없다 -> capHours는 항상 0보다 크다(허용 최대 대기가 충분할 때).
+  assert.ok(optA.capHours > 0);
+  assert.ok(optB.capHours > 0);
+
+  // (d) 허용 최대 대기가 최소 후보(0.5h)보다 작으면 대기 불가(= 즉시 보트와 동일)로 처리된다.
+  const inputsNone = baseInputs({ currentWindSpeed: 11, hMaxHours: 0.3 });
+  const optNone = engine.findOptimalWaitCap(inputsNone);
+  assert.equal(optNone.capHours, 0);
+  assert.equal(optNone.pSuccess, 0);
 });
 
 test("7) 보정 후에도 p_h 값이 [0,1] 범위를 벗어나지 않음(음수 없음)", () => {
