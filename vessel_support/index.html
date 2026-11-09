@@ -74,6 +74,11 @@
 <canvas id="mapWindPfix" width="440" height="440"></canvas>
 <div class="legend" id="legendWindPfix"></div>
 
+<h2>경계 지도: p_fix × 예인/드론 비용비율</h2>
+<p style="font-size:0.8rem; color:#596273;">가로는 p_fix, 세로는 예인/드론 비용비율. 나머지 입력은 현재 값 고정.</p>
+<canvas id="mapCostPfix" width="440" height="440"></canvas>
+<div class="legend" id="legendCostPfix"></div>
+
 <footer>
   모의 관제 정보와 운영자 입력 사용, 실제 관제망 연결 아님.<br>
   기상 확률: 기상청 오륙도 등표(984) 1분 자료로 학습한 기존 모델의 2024 테스트 기간 예측 요약, 나머지는 가정값입니다.
@@ -824,6 +829,7 @@ if (typeof module !== "undefined" && module.exports) {
     renderPlanTable(result);
     renderRecommendation(result);
     drawMap("mapWindPfix", "legendWindPfix", "pFix", 0, 1, "currentWindSpeed", 0, 20, 40);
+    drawMap("mapCostPfix", "legendCostPfix", "pFix", 0, 1, "tugToDroneCostRatio", 0, 10, 40);
   }
 
   render();
