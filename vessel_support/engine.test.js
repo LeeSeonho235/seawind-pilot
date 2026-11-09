@@ -199,3 +199,18 @@ test("8) 상황 프리셋 A(드론 승) != 프리셋 B(보트 승)", () => {
   assert.equal(resultB.winner.id, "boat_team");
   assert.notEqual(resultA.winner.id, resultB.winner.id);
 });
+
+test("10) 기상 확률(p_h) 입력이 추천을 바꾼다(프리셋 C형 상황: 전부 0으로 두면 drone_tug->tug)", () => {
+  const scenario = baseInputs({
+    currentWindSpeed: 11, boatTimeHours: 8, pFix: 0.9, droneTimeHours: 1, tugTimeHours: 10,
+    tugToDroneCostRatio: 3, hMaxHours: 6,
+  });
+  const withRealTable = engine.evaluate(scenario);
+  assert.equal(withRealTable.winner.id, "drone_tug");
+
+  const zeroTable = JSON.parse(JSON.stringify(FIXTURE_TABLE));
+  zeroTable.rows.forEach((r) => Object.keys(r.H).forEach((h) => { r.H[h].p_mean_mono = 0; }));
+  const withZeroTable = engine.evaluate(Object.assign({}, scenario, { phTable: zeroTable }));
+  assert.equal(withZeroTable.winner.id, "tug");
+  assert.notEqual(withRealTable.winner.id, withZeroTable.winner.id);
+});

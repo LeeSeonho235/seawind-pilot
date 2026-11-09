@@ -61,6 +61,7 @@
 <div style="margin-top:12px;">
   <button id="presetA">드론이 이기는 조건 예시</button>
   <button id="presetB" class="secondary">보트가 이기는 조건 예시</button>
+  <button id="presetC" class="secondary">보트가 멀고 바람이 기준을 넘는 조건 예시</button>
   <button id="bumpWindBtn" class="secondary">위 예시에서 풍속만 올려보기(13 m/s)</button>
   <button id="presetCheckBtn" class="secondary">두 예시 승자 다른지 점검</button>
   <div id="presetCheck"></div>
@@ -79,10 +80,24 @@
     가정값 기준 성공 확률(p_fix) 약 0.30 이상이면 드론 우선이 이깁니다. (식으로 푼 시간 기준
     경계는 약 0.25이고, 추천 규칙의 5% 허용오차를 적용하면 실제로는 약 0.30에서 뒤집힙니다.)
   </div>
+  <p style="font-size:0.78rem; color:#596273; margin-top:8px;">
+    상황 C(세 번째 예시)는 상황 A와 똑같이 두고 풍속만 기준을 넘긴(11 m/s) 뒤 보트 시간을 8h로
+    늘린 것이다. 보트 시간 4~12h를 훑어보면 풍속 11에서는 6h부터, 풍속 13에서는 7h(예인)→9h
+    (병행)부터 "드론 우선(순수 대기)"이 아니라 <b>"드론+예인 병행"</b>이 이기기 시작한다(순수
+    드론 대기 단독은 이 구간에서 전체 승자가 된 적이 없다) — 그래서 막 뒤집히는 경계값인 6h가
+    아니라, 병행이 확실히 이기는 영역 안쪽인 8h를 골랐다(자세한 탐색 결과는 DEVLOG 참고).
+  </p>
 </div>
+
+<div id="windBoatBanner" class="banner" style="margin-top:4px;"></div>
 
 <h2>계획 비교</h2>
 <table id="planTable"></table>
+<p style="font-size:0.76rem; color:#596273; margin-top:6px;">
+  의사결정비용(지수)은 <b>예인 취소료를 반영하지 않습니다(가정)</b> — "드론+예인 병행"에서
+  드론이 성공해 병행 중이던 예인을 취소하는 분기는 비용지수에 드론 비용(=1)만 들어가고, 취소료는
+  더해지지 않습니다. 실패해서 예인을 실제로 쓰는 분기만 (1+예인/드론 비용비율)이 들어갑니다.
+</p>
 
 <h2>추천</h2>
 <div class="card">
@@ -146,6 +161,9 @@
   // 기획안 상황 B: 원인 불확실, 외부 진단 필요(선내 정비 불가) -> 드론/병행이 "선내 정비 불가"로
   // 제외되어 보트 정비팀이 이김. p_fix 등 나머지 값은 A와 전부 동일(onboardRepairPossible만 다름).
   var PRESET_B = Object.assign({}, PRESET_COMMON, { onboardRepairPossible: false });
+  // 상황 C: 상황 A와 같되 풍속이 기준을 넘고(11) 보트가 멀다(8h) -> "드론+예인 병행"이 이김.
+  // 경계값(6h)이 아니라 병행이 확실히 이기는 영역 안쪽(8h)을 골랐다(DEVLOG 탐색 결과 참고).
+  var PRESET_C = Object.assign({}, PRESET_A, { currentWindSpeed: 11, boatTimeHours: 8 });
 
   var PLAN_COLOR = { drone_first: "#2f6fd6", boat_team: "#9aa5b1", tug: "#d6772f", drone_tug: "#2fa65a" };
   var PLAN_LABEL = { drone_first: "드론 우선", boat_team: "보트 정비팀", tug: "예인", drone_tug: "드론+예인 병행" };
@@ -203,6 +221,7 @@
   });
   document.getElementById("presetA").addEventListener("click", function () { applyPreset(PRESET_A); });
   document.getElementById("presetB").addEventListener("click", function () { applyPreset(PRESET_B); });
+  document.getElementById("presetC").addEventListener("click", function () { applyPreset(PRESET_C); });
   document.getElementById("presetCheckBtn").addEventListener("click", function () {
     var resA = E.evaluate(Object.assign({}, PRESET_A, { phTable: PH_TABLE_THR10, config: CONFIG }));
     var resB = E.evaluate(Object.assign({}, PRESET_B, { phTable: PH_TABLE_THR10, config: CONFIG }));
@@ -246,15 +265,22 @@
     }
     title.textContent = result.winner ? PLAN_LABEL[result.winner.id] : "추천 불가(모든 계획 제외)";
     var wm = result.waitModel;
+    var droneLabelPrefix = result.winner && result.winner.id === "drone_tug" ? "병행 계획의 드론 쪽 " : "";
+    var capText = "";
     if (wm && wm.droneImmediate) {
-      capLine.textContent = "현재 풍속이 기준 이하라 대기 없이 즉시 출발(단순화 가정).";
+      capText = "현재 풍속이 기준 이하라 대기 없이 즉시 출발(단순화 가정).";
     } else if (wm && wm.optimalCapHours > 0) {
-      capLine.textContent = "최적 대기 한도 " + wm.optimalCapHours + "시간, 그 안에 비행창이 열릴 확률 "
+      capText = droneLabelPrefix + "최적 대기 한도 " + wm.optimalCapHours + "시간, 그 안에 비행창이 열릴 확률 "
         + (wm.pSuccess * 100).toFixed(0) + "%(오륙도 모델 예측 요약)"
         + (wm.interpolated ? " — 보간 추정값(0.5h는 p_h 격자점이 아니라 0h~1h 선형보간)" : "");
     } else if (wm) {
-      capLine.textContent = "허용 최대 대기가 너무 짧아 대기 후보가 없음(= 즉시 보트와 동일하게 처리).";
+      capText = "허용 최대 대기가 너무 짧아 대기 후보가 없음(= 즉시 보트와 동일하게 처리).";
     }
+    var tugPlan = result.plans && result.plans.find(function (p) { return p.id === "tug"; });
+    if (tugPlan && !tugPlan.excluded) {
+      capText += (capText ? " " : "") + "예인 해소 시간 " + tugPlan.trafficResolveHours.toFixed(2) + "h.";
+    }
+    capLine.textContent = capText;
     if (result.uncertain) {
       var flips = result.flippedBy.map(function (f) {
         return f.label + (f.newWinnerId ? " → " + PLAN_LABEL[f.newWinnerId] : " → 추천 없음");
@@ -265,6 +291,24 @@
       badge.innerHTML = '<span class="badge ok">민감도 검사 통과</span>';
     }
     ul.innerHTML = result.reasonLines.map(function (l) { return "<li>" + l + "</li>"; }).join("");
+  }
+
+  function renderWindBoatBanner(inputs, result) {
+    var el = document.getElementById("windBoatBanner");
+    if (result.emergency || inputs.currentWindSpeed <= inputs.config.windThreshold) {
+      el.innerHTML = "";
+      return;
+    }
+    var row = E.findPhRow(inputs.phTable, inputs.currentWindSpeed);
+    var h1 = row.H["1"] && row.H["1"].n > 0 ? row.H["1"].p_mean_mono : null;
+    var needed = E.requiredPSuccessForDroneWin(inputs, 1);
+    var neededTxt = needed === null ? "(현재 가정으로는 확률이 100%여도 못 이김)"
+      : "약 " + Math.round(needed * 100) + "% 필요";
+    var h1Txt = h1 === null ? "확인 불가" : "약 " + Math.round(h1 * 100) + "%";
+    el.innerHTML = "현재 가정(보트 " + inputs.boatTimeHours + "h)에서는 풍속이 기준을 넘으면 순수 대기보다 보트가 "
+      + "유리할 수 있음(1시간 내 개장 확률 " + h1Txt + ", p_fix " + inputs.pFix + " 기준 대기가 이기려면 "
+      + neededTxt + ", 이 값은 보트 시간과 p_fix에 따라 달라짐). 보트가 먼 경우 드론 대기 + 예인 병행이 "
+      + "유리해질 수 있음.";
   }
 
   // ---------- 경계 지도 ----------
@@ -306,6 +350,7 @@
       reasonLines: ["비상 상태라 계획 비교를 중단했습니다."] } : E.evaluate(inputs);
     renderPlanTable(result);
     renderRecommendation(result);
+    renderWindBoatBanner(inputs, result);
     drawMap("mapWindPfix", "legendWindPfix", "pFix", 0, 1, "currentWindSpeed", 0, 20, 40);
     drawMap("mapCostPfix", "legendCostPfix", "pFix", 0, 1, "tugToDroneCostRatio", 0, 10, 40);
   }

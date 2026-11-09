@@ -114,6 +114,34 @@ function findOptimalWaitCap(inputs) {
            interpolated: best.capHours === 0.5, row: row };
 }
 
+/**
+ * 설명용 근사: "capHours 안에 열릴 확률(pSuccess)이 얼마면 드론 우선이 보트 정비팀을 이길까"를
+ * 역산한다. 실제 p_h 곡선 모양은 모르는 채로 던지는 가상의 질문이라, (0,0)~(capHours,pSuccess)
+ * 균등 선형(기대 대기시간=capHours/2)이라고 가정한다 — 엔진이 실제로 쓰는 보간과 같은 방식이라
+ * capHours가 p_h 격자점(1,2,3,4,6)일 때는 실제 모델과도 맞아떨어진다. "이기려면"은 추천 규칙의
+ * 동률 허용오차(tol)까지 반영해, 보트/(1+tol) 밑으로 내려가는 지점을 찾는다(= 비용이 더 싼
+ * 보트와의 동률 비교에서도 이기는 지점). 이분법으로 풀며, 그런 pSuccess가 없으면(보트가 항상
+ * 이기거나 항상 짐) null을 돌려준다.
+ */
+function requiredPSuccessForDroneWin(inputs, capHours) {
+  var tol = inputs.config.recommendTolerancePct;
+  var boatResolve = inputs.boatTimeHours; // planBoatTeam()과 동일(해소=복구=보트시간)
+  var target = boatResolve / (1 + tol);
+  function resolveAt(pSuccess) {
+    var eWait = capHours / 2; // 균등 선형 가정
+    return droneFirstResolve(inputs, pSuccess, eWait, capHours, inputs.pFix);
+  }
+  var at0 = resolveAt(0), at1 = resolveAt(1);
+  if (at1 >= target) return null; // pSuccess=1이어도 못 이김
+  if (at0 <= target) return 0; // pSuccess=0에서도 이미 이김(사실상 거의 없음)
+  var lo = 0, hi = 1;
+  for (var i = 0; i < 40; i++) {
+    var mid = (lo + hi) / 2;
+    if (resolveAt(mid) > target) lo = mid; else hi = mid;
+  }
+  return hi;
+}
+
 /** 입력에서 현재 풍속/허용 최대 대기 기준 pSuccess, EWait, 최적 대기한도를 계산한다. */
 function waitModel(inputs) {
   var windThreshold = inputs.config.windThreshold;
@@ -198,6 +226,8 @@ function planDroneTug(inputs, wm) {
       resolve: Math.min(droneRecoverSuccess, tugResolve) },
     { prob: pSuccess * (1 - pFix) + (1 - pSuccess), recover: tugRecover, resolve: tugResolve },
   ];
+  // 비용지수: 드론 성공 분기(branches[0])는 "1"(드론 비용)만 들어간다 — 이 분기에서는 병행
+  // 중이던 예인을 취소하게 되는데, 그 취소료는 반영되어 있지 않다(가정, README/DEVLOG 참고).
   return summarizePlan("drone_tug", "드론 + 예인 병행", branches,
     branches[0].prob, 1 + inputs.tugToDroneCostRatio);
 }
@@ -337,6 +367,7 @@ var EXPORTS = {
   HOURS: HOURS, findPhRow: findPhRow, pOpenPoints: pOpenPoints, interpLinear: interpLinear,
   pOpenAt: pOpenAt, expectedWaitGivenSuccess: expectedWaitGivenSuccess, waitModel: waitModel,
   findOptimalWaitCap: findOptimalWaitCap, droneFirstResolve: droneFirstResolve,
+  requiredPSuccessForDroneWin: requiredPSuccessForDroneWin,
   planDroneFirst: planDroneFirst, planBoatTeam: planBoatTeam, planTug: planTug, planDroneTug: planDroneTug,
   buildAllPlans: buildAllPlans, recommend: recommend, sensitivityUncertain: sensitivityUncertain,
   sensitivityCheck: sensitivityCheck, evaluate: evaluate,
