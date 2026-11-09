@@ -994,7 +994,8 @@ if (typeof module !== "undefined" && module.exports) {
       capText = "허용 최대 대기가 너무 짧아 대기 후보가 없음(= 즉시 보트와 동일하게 처리).";
     }
     var tugPlan = result.plans && result.plans.find(function (p) { return p.id === "tug"; });
-    if (tugPlan && !tugPlan.excluded && result.winner && result.winner.id !== "tug") {
+    if (tugPlan && !tugPlan.excluded && result.winner
+        && (result.winner.id === "tug" || result.winner.id === "drone_tug")) {
       capText += (capText ? " " : "") + "예인 해소 시간 " + tugPlan.trafficResolveHours.toFixed(2) + "h.";
     }
     capLine.textContent = capText;
