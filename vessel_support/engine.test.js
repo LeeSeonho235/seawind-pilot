@@ -27,8 +27,9 @@ const BASE_CONFIG = {
   boatCostRatio: 1.5,
   tugPrepFraction: 0.3,
   tugConnectFraction: 0.5,
-  boatConnectFraction: 0.5,
+  pBoatSuccess: 1.0,
   windThreshold: 10,
+  recommendTolerancePct: 0.05,
   sensitivity: { pFixDelta: 0.1, costRatioPct: 0.5, windDelta: 2 },
 };
 
@@ -104,22 +105,29 @@ test("4b) 선내 정비 불가 -> 드론/병행 제외(보트/예인 유지)", (
   assert.equal(p.tug.excluded, false);
 });
 
-test("5) 병행 계획: 겹치는 시간 비합산(max 규칙)", () => {
-  const config = Object.assign({}, BASE_CONFIG, { tugPrepFraction: 0.3 });
-  // tugTimeHours=10 -> prep=3, postPrep=7
-  const inputsA = baseInputs({ config, pFix: 0, droneTimeHours: 1, tugTimeHours: 10 });
-  const wmA = { pSuccess: 1, eWait: 0 }; // tFailB = eWait+droneTimeHours = 1 < prep(3)
-  const planA = engine.planDroneTug(inputsA, wmA);
-  // overlapBase=max(1,3)=3 -> recover=3+7=10, 단순합(3+1+7=11)보다 작아야 함
-  assert.equal(planA.selfRecoveryHours, 10);
-  assert.ok(planA.selfRecoveryHours < 3 + 1 + 7);
+test("5) 병행 계획: 예인은 드론과 무관하게 처음부터 병행(겹치는 시간 비합산)", () => {
+  // tugTimeHours=10, tugPrepFraction=0.3, tugConnectFraction=0.5 -> tugResolve=3+3.5=6.5, tugRecover=10
+  const config = BASE_CONFIG;
 
-  const inputsB = baseInputs({ config, pFix: 0, droneTimeHours: 5, tugTimeHours: 10 });
-  const wmB = { pSuccess: 1, eWait: 0 }; // tFailB = 5 > prep(3)
-  const planB = engine.planDroneTug(inputsB, wmB);
-  // overlapBase=max(5,3)=5 -> recover=5+7=12, 단순합(3+5+7=15)보다 작아야 함
-  assert.equal(planB.selfRecoveryHours, 12);
-  assert.ok(planB.selfRecoveryHours < 3 + 5 + 7);
+  // (a) 드론 성공이 예인보다 빠름(droneTimeHours=2 < tugResolve=6.5): 해소=복구=드론 시간 그대로.
+  const inputsA = baseInputs({ config, pFix: 1, droneTimeHours: 2, tugTimeHours: 10 });
+  const planA = engine.planDroneTug(inputsA, { pSuccess: 1, eWait: 0 });
+  assert.equal(planA.selfRecoveryHours, 2);
+  assert.equal(planA.trafficResolveHours, 2);
+
+  // (b) 드론 성공이 예인보다 느림(droneTimeHours=8 > tugResolve=6.5): 해소는 예인이 먼저 끝낸
+  // 시점(6.5)을 쓰고, 자체복구는 그래도 드론이 고친 시점(8) 그대로 -- 둘을 더하지 않는다.
+  const inputsB = baseInputs({ config, pFix: 1, droneTimeHours: 8, tugTimeHours: 10 });
+  const planB = engine.planDroneTug(inputsB, { pSuccess: 1, eWait: 0 });
+  assert.equal(planB.selfRecoveryHours, 8);
+  assert.equal(planB.trafficResolveHours, 6.5);
+
+  // (c) 드론이 실패(pFix=0)하면 예인 혼자 쓴 값(10/6.5) 그대로다. droneTimeHours를 아무리
+  // 키워도(100) 그 시간이 예인 타임라인에 추가로 더해지지 않아야 한다(비합산의 핵심).
+  const inputsC = baseInputs({ config, pFix: 0, droneTimeHours: 100, tugTimeHours: 10 });
+  const planC = engine.planDroneTug(inputsC, { pSuccess: 1, eWait: 0 });
+  assert.equal(planC.selfRecoveryHours, 10);
+  assert.equal(planC.trafficResolveHours, 6.5);
 });
 
 test("6) H_max 보간 경계: 그리드 중간값 보간 + 초과 시 대체수단 비중 증가", () => {
